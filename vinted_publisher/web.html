@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ripubblica guardaroba</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,800&display=swap" rel="stylesheet">
+<style>
+:root {
+  --paper: #EEF1EC; --ink: #22303A; --muted: #66727B; --tag: #FFFFFF;
+  --thread: #3B5BA9; --ok: #2E7A55; --err: #B5402F; --line: #CDD4CF;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --paper: #161C21; --ink: #E4E8EA; --muted: #95A1A9; --tag: #1F272E;
+    --thread: #8FA8E6; --ok: #6CC49A; --err: #EE8A76; --line: #2F3940;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink);
+  font: 17px/1.5 "Atkinson Hyperlegible", system-ui, sans-serif;
+}
+.wrap { max-width: 1120px; margin: 0 auto; padding: 40px 16px 80px; }
+h1, h2 { font-family: "Bricolage Grotesque", sans-serif; margin: 0; }
+h1 { font-weight: 800; font-size: clamp(2.2rem, 6vw, 4rem); line-height: 1; letter-spacing: -0.02em; }
+.count { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 1.15rem; margin-top: 12px; min-height: 1.5em; }
+
+/* The seam: a dashed stitch that fills with thread as listings are rehung */
+.seam { position: relative; height: 22px; margin: 28px 0 40px; }
+.seam::before, .seam .fill {
+  content: ""; position: absolute; left: 0; top: 50%; height: 0;
+  border-top: 3px dashed var(--line); width: 100%;
+}
+.seam .fill { border-top: 3px dashed var(--thread); width: 0; transition: width .6s ease; }
+.seam .fill::after {
+  content: ""; position: absolute; right: -6px; top: -8px; width: 13px; height: 13px;
+  border-radius: 50%; background: var(--thread); opacity: 0; transition: opacity .3s;
+}
+.running .seam .fill::after { opacity: 1; }
+
+.grid { display: grid; grid-template-columns: 300px 1fr; gap: 48px; align-items: start; }
+@media (max-width: 800px) { .grid { grid-template-columns: 1fr; gap: 32px; } }
+
+form { display: grid; gap: 22px; position: sticky; top: 24px; }
+fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
+legend, label.f { font-weight: 700; margin-bottom: 6px; padding: 0; }
+.opt { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.opt input { margin-top: 5px; accent-color: var(--thread); }
+.opt small { display: block; color: var(--muted); font-size: .9rem; }
+textarea, input[type=number] {
+  width: 100%; font: inherit; color: inherit; background: var(--tag);
+  border: 1.5px solid var(--line); border-radius: 6px; padding: 10px 12px;
+}
+textarea { min-height: 84px; resize: vertical; font-size: .95rem; }
+.hint { color: var(--muted); font-size: .9rem; margin: 4px 0 0; }
+button {
+  font: 700 1rem/1 "Atkinson Hyperlegible", sans-serif; border-radius: 999px;
+  padding: 14px 22px; cursor: pointer; border: 2px solid var(--thread);
+  background: var(--thread); color: var(--paper);
+}
+button.ghost { background: transparent; color: var(--ink); border-color: var(--line); }
+button.danger { background: var(--err); border-color: var(--err); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+:focus-visible { outline: 3px solid var(--thread); outline-offset: 3px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.warn { margin: 0; color: var(--err); font-size: .95rem; }
+
+/* Feed of hang tags */
+.rack { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.tag {
+  position: relative; background: var(--tag); padding: 16px 18px 16px 46px;
+  border-radius: 4px 14px 14px 4px; border-left: 4px solid var(--line);
+}
+.tag::before { /* punched hole */
+  content: ""; position: absolute; left: 16px; top: 22px; width: 12px; height: 12px;
+  border-radius: 50%; background: var(--paper); box-shadow: inset 0 0 0 2px var(--line);
+}
+.tag[data-s=ok] { border-left-color: var(--ok); }
+.tag[data-s=err] { border-left-color: var(--err); }
+.tag[data-s=work] { border-left-color: var(--thread); }
+.tag[data-s=skip] { opacity: .65; }
+.tag h2 { font-weight: 500; font-size: 1.15rem; line-height: 1.3; }
+.tag .row { display: flex; justify-content: space-between; gap: 16px; align-items: baseline; }
+.tag .price { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tag .state { margin: 4px 0 0; color: var(--muted); font-size: .95rem; }
+.tag[data-s=ok] .state { color: var(--ok); }
+.tag[data-s=err] .state { color: var(--err); }
+.tag .meta { margin: 8px 0 0; font-size: .9rem; color: var(--muted); overflow-wrap: anywhere; }
+.tag a { color: var(--thread); }
+.empty { color: var(--muted); padding: 28px 0; max-width: 46ch; }
+details { margin-top: 32px; }
+summary { cursor: pointer; color: var(--muted); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .82rem; background: var(--tag); padding: 14px; border-radius: 6px; max-height: 360px; overflow: auto; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap" id="app">
+  <h1 id="head">Ripubblica il guardaroba</h1>
+  <p class="count" id="count">Ogni annuncio viene ricreato come nuovo, poi il vecchio viene cancellato.</p>
+  <div class="seam" aria-hidden="true"><div class="fill" id="fill"></div></div>
+
+  <div class="grid">
+    <form id="form">
+      <fieldset>
+        <legend>Cosa fare</legend>
+        <label class="opt"><input type="radio" name="mode" value="dry" checked>
+          <span>Solo controllo<small>Legge gli annunci e mostra i dati. Non cambia nulla.</small></span></label>
+        <label class="opt"><input type="radio" name="mode" value="real">
+          <span>Ripubblica davvero<small>Crea il nuovo annuncio, poi cancella il vecchio. Venduti e riservati vengono saltati.</small></span></label>
+      </fieldset>
+      <div>
+        <label class="f" for="only">Solo questi annunci</label>
+        <textarea id="only" placeholder="ID separati da virgola o spazio"></textarea>
+        <p class="hint">Vuoto = tutto il guardaroba.</p>
+      </div>
+      <div>
+        <label class="f" for="limit">Al massimo</label>
+        <input type="number" id="limit" min="1" placeholder="tutti">
+      </div>
+      <p class="warn" id="warn" hidden></p>
+      <div class="actions">
+        <button type="submit" id="go">Avvia controllo</button>
+        <button type="button" class="ghost" id="stop" hidden>Interrompi</button>
+        <button type="button" class="ghost" id="retry" hidden>Riprova i falliti</button>
+      </div>
+    </form>
+
+    <section aria-live="polite">
+      <ul class="rack" id="rack"></ul>
+      <p class="empty" id="empty">Nessuna ripubblicazione in corso. Si aprirà una finestra del browser: lasciala lavorare.</p>
+      <details><summary>Log completo</summary><pre id="log"></pre></details>
+    </section>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const form = $("form"), go = $("go"), warn = $("warn");
+let items = {}, cur = null, total = 0, armed = false, dry = true;
+
+const mode = () => form.mode.value;
+function label() {
+  armed = false; warn.hidden = true; go.classList.remove("danger");
+  go.textContent = mode() === "dry" ? "Avvia controllo" : "Ripubblica";
+}
+form.addEventListener("change", e => { if (e.target.name === "mode") label(); });
+
+form.addEventListener("submit", async e => {
+  e.preventDefault();
+  if (mode() === "real" && !armed) {
+    armed = true; go.classList.add("danger"); go.textContent = "Conferma e ripubblica";
+    warn.textContent = "I vecchi annunci verranno cancellati dopo che il nuovo è online. Se un passaggio fallisce, il vecchio resta.";
+    warn.hidden = false; return;
+  }
+  dry = mode() === "dry";
+  const r = await fetch("/run", { method: "POST", body: JSON.stringify({
+    dry_run: dry, only: $("only").value, limit: $("limit").value }) });
+  if (!r.ok) { warn.textContent = (await r.json()).error; warn.hidden = false; return; }
+  label(); listen(true);
+});
+
+$("stop").onclick = () => fetch("/stop", { method: "POST" });
+$("retry").onclick = () => {
+  $("only").value = Object.values(items).filter(t => t.s === "err").map(t => t.id).join(", ");
+  $("limit").value = ""; $("retry").hidden = true; $("only").focus();
+};
+
+function tag(t) {
+  if (!t.el) { t.el = document.createElement("li"); t.el.className = "tag"; $("rack").append(t.el); }
+  t.el.dataset.s = t.s;
+  t.el.innerHTML = `<div class="row"><h2></h2><span class="price"></span></div><p class="state"></p>` +
+    (t.meta ? `<p class="meta"></p>` : "");
+  t.el.querySelector("h2").textContent = t.title || `Annuncio ${t.id}`;
+  t.el.querySelector(".price").textContent = t.price || "";
+  const st = t.el.querySelector(".state");
+  st.textContent = t.msg;
+  if (t.url) { st.append(" "); const a = document.createElement("a"); a.href = t.url; a.target = "_blank"; a.rel = "noopener"; a.textContent = "Apri il nuovo"; st.append(a); }
+  if (t.meta) t.el.querySelector(".meta").textContent = t.meta;
+}
+const set = (s, msg) => { if (cur) { cur.s = s; cur.msg = msg; tag(cur); } };
+
+function progress(running) {
+  const done = Object.values(items).filter(t => t.s !== "work").length;
+  const ok = Object.values(items).filter(t => t.s === "ok").length;
+  const err = Object.values(items).filter(t => t.s === "err").length;
+  $("fill").style.width = total ? `${100 * done / total}%` : "0";
+  $("head").textContent = total ? `${done} di ${total}` : "Ripubblica il guardaroba";
+  if (total) $("count").textContent = dry
+    ? `${running ? "Controllo in corso" : "Controllo finito"}: nessun annuncio è stato modificato.`
+    : `${ok} ripubblicati, ${err} con errori${running ? ", lavoro in corso" : ""}.`;
+  $("retry").hidden = running || !err;
+}
+
+function line(l) {
+  $("log").textContent += l + "\n";
+  let m;
+  if (l.includes("DRY RUN")) dry = true;
+  else if (l.includes("Ogni annuncio verrà cancellato")) dry = false;
+  if ((m = l.match(/Trovati (\d+) annunci/))) total = +m[1];
+  else if ((m = l.match(/^\[(\d+)\/(\d+)\] Scraping annuncio (\d+)/))) {
+    total = +m[2]; cur = items[m[3]] = { id: m[3], s: "work", msg: "Lettura dell'annuncio" }; tag(cur);
+  }
+  else if (!cur) return;
+  else if ((m = l.match(/^\s*→ (.+) — (€[\d.]+)/))) { cur.title = m[1]; cur.price = m[2].replace(".", ","); tag(cur); }
+  else if ((m = l.match(/⏭ (.+)/))) set("skip", m[1].replace(/,? salto\.?/, "") + ": saltato");
+  else if ((m = l.match(/^\s+categoria: (.+)/))) { cur.meta = m[1]; tag(cur); }
+  else if (l.match(/^\s+descrizione:/)) set("ok", "Dati letti, pronto per la ripubblicazione");
+  else if (l.includes("📤")) set("work", "Creazione del nuovo annuncio");
+  else if ((m = l.match(/✓ Creato: (\S+)/))) { cur.url = m[1]; set("work", "Nuovo annuncio online"); }
+  else if (l.includes("🗑")) set("work", "Cancellazione del vecchio");
+  else if (l.includes("Vecchio annuncio cancellato")) set("ok", "Ripubblicato.");
+  else if ((m = l.match(/✗ Errore: (.+)/))) set("err", m[1]);
+}
+
+let es;
+function listen(fresh) {
+  if (fresh) { items = {}; cur = null; total = 0; $("rack").innerHTML = ""; $("log").textContent = ""; }
+  es && es.close();
+  es = new EventSource("/events");
+  let got = false;
+  es.onerror = () => { es.close(); go.disabled = false; }; // no auto-reconnect: it would replay the log twice
+  es.onmessage = e => {
+    if (!got) { got = true; $("app").classList.add("running"); $("stop").hidden = false; go.disabled = true; $("empty").hidden = true; }
+    line(JSON.parse(e.data)); progress(true);
+  };
+  es.addEventListener("end", e => {
+    es.close(); $("app").classList.remove("running"); $("stop").hidden = true; go.disabled = false;
+    const code = JSON.parse(e.data);
+    if (got) {
+      progress(false);
+      if (code && !total) { warn.textContent = "Si è fermato prima di iniziare. Controlla il log completo (spesso serve rifare il login)."; warn.hidden = false; }
+      else if (code < 0) $("count").textContent += " Interrotto: controlla l'ultimo annuncio, potrebbe essere doppio.";
+    }
+  });
+}
+listen(false); // riprende una ripubblicazione già in corso
+</script>
+</body>
+</html>
