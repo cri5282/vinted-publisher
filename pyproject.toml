@@ -28,3 +28,7 @@ dev = [
 
 [project.scripts]
 vinted = "vinted_publisher.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vinted_publisher*"]
+
