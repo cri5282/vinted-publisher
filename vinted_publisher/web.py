@@ -1,94 +1,714 @@
-"""Local web UI for `vinted republish`: runs the CLI as a subprocess and streams its output (SSE)."""
+"""FastAPI web backend for vinted-publisher: REST API, SSE job stream, media serving, Oracle remote login."""
 from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import hmac
 import json
 import os
-import subprocess
-import sys
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shutil
+from typing import Any
 
-HTML = (Path(__file__).parent / "web.html").read_bytes()
-# ponytail: single global run, one browser profile can't be driven twice anyway
-run = {"proc": None, "lines": [], "id": 0}
-lock = threading.Lock()
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
+import uvicorn
+
+from .jobs import JobBusyError, JobManager
+from .media import (
+    HEIF_SUPPORTED,
+    draft_screenshot_path,
+    ensure_thumbnail,
+    resolve_folder_photos,
+    resolve_photo_path,
+    save_uploaded_photos,
+    sign_media_token,
+    validate_segment,
+    verify_media_token,
+)
+from .models import ListingData, StateStore, Status
+from .remote_login import RemoteLoginManager
+from .scanner import scan_directory
+
+load_dotenv()
+
+DEFAULT_ORIGINS = [
+    "https://cri5282.github.io",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+]
+
+LEGACY_HTML_PATH = Path(__file__).parent / "web.html"
+DEFAULT_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
-def _pump(proc):
-    for line in proc.stdout:
-        run["lines"].append(line.rstrip("\n"))
-    proc.wait()
+class PrivateNetworkAccessMiddleware(BaseHTTPMiddleware):
+    """Adds Access-Control-Allow-Private-Network header required by Chromium for HTTPS -> Tailscale calls."""
+
+    async def dispatch(self, request: Request, call_next):
+        response: Response = await call_next(request)
+        if request.headers.get("access-control-request-private-network", "").lower() == "true":
+            response.headers["Access-Control-Allow-Private-Network"] = "true"
+        return response
 
 
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        pass
+class ListingPatch(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    category_path: list[str] | None = None
+    brand: str | None = None
+    size: str | None = None
+    condition: str | None = None
+    color: str | None = None
+    material: str | None = None
+    gender: str | None = None
+    price: float | None = None
+    photo_order: list[int] | None = None
 
-    def _send(self, code, body=b"", ctype="application/json"):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
-    def do_GET(self):
-        if self.path == "/":
-            return self._send(200, HTML, "text/html; charset=utf-8")
-        if self.path.startswith("/events"):
-            return self._events()
-        self._send(404)
+class ItemPatchRequest(BaseModel):
+    status: str | None = None
+    listing_data: ListingPatch | None = None
 
-    def _events(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.end_headers()
-        rid, sent = run["id"], 0
+
+class ScanJobRequest(BaseModel):
+    folders: list[str] | None = None
+
+
+class PublishJobRequest(BaseModel):
+    folders: list[str] = Field(default_factory=list)
+    draft: bool = True
+
+
+class RepublishJobRequest(BaseModel):
+    dry_run: bool = True
+    limit: int | None = None
+    only: list[str] | None = None
+
+
+class FetchStyleRequest(BaseModel):
+    limit: int | None = None
+
+
+def _parse_origins(raw: str | None) -> list[str]:
+    if not raw:
+        return list(DEFAULT_ORIGINS)
+    origins = [o.strip().rstrip("/") for o in raw.split(",") if o.strip()]
+    return origins or list(DEFAULT_ORIGINS)
+
+
+def create_app(
+    *,
+    sync_dir: Path | None = None,
+    state_path: Path | None = None,
+    api_token: str | None = None,
+    allowed_origins: list[str] | None = None,
+    dist_dir: Path | None = None,
+) -> FastAPI:
+    load_dotenv()
+
+    def get_sync_dir() -> Path:
+        if sync_dir is not None:
+            return sync_dir
+        return Path(os.getenv("SYNC_DIR", "~/Sync/Vinted")).expanduser()
+
+    def get_state_path() -> Path:
+        if state_path is not None:
+            return state_path
+        return Path.home() / ".vinted-publisher" / "state.json"
+
+    def get_state() -> StateStore:
+        return StateStore(get_state_path())
+
+    def get_domain() -> str:
+        return os.getenv("VINTED_DOMAIN", "vinted.it")
+
+    def get_api_key() -> str:
+        return os.getenv("GEMINI_API_KEY", "")
+
+    def get_style_limit() -> int:
         try:
-            while True:
-                lines = run["lines"]
-                while sent < len(lines):
-                    self.wfile.write(f"data: {json.dumps(lines[sent])}\n\n".encode())
-                    sent += 1
-                proc = run["proc"]
-                if proc is None or (proc.poll() is not None and sent >= len(run["lines"])) or rid != run["id"]:
-                    code = proc.returncode if proc else None
-                    self.wfile.write(f"event: end\ndata: {json.dumps(code)}\n\n".encode())
-                    return
-                self.wfile.flush()
-                time.sleep(0.3)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+            return max(1, int(os.getenv("STYLE_SAMPLE_SIZE", "15")))
+        except ValueError:
+            return 15
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        with lock:
-            busy = run["proc"] is not None and run["proc"].poll() is None
-            if self.path == "/stop":
-                if busy:
-                    run["proc"].terminate()
-                return self._send(200, b"{}")
-            if self.path != "/run":
-                return self._send(404)
-            if busy:
-                return self._send(409, b'{"error":"Una ripubblicazione \xc3\xa8 gi\xc3\xa0 in corso."}')
-            # Headless scraping of the wardrobe returns 0 items: always headed
-            cmd = [sys.executable, "-m", "vinted_publisher.cli", "republish", "--headed"]
-            if body.get("dry_run"):
-                cmd.append("--dry-run")
-            if str(body.get("limit") or "").isdigit():
-                cmd += ["--limit", str(body["limit"])]
-            ids = ",".join(i for i in str(body.get("only") or "").replace(" ", ",").split(",") if i.isdigit())
-            if ids:
-                cmd += ["--only", ids]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
-            run.update(proc=proc, lines=[], id=run["id"] + 1)
-            threading.Thread(target=_pump, args=(proc,), daemon=True).start()
-        self._send(200, b"{}")
+    def get_web_token() -> str:
+        if api_token is not None:
+            return api_token
+        return (os.getenv("WEB_API_TOKEN") or "").strip()
+
+    origins = allowed_origins if allowed_origins is not None else _parse_origins(os.getenv("ALLOWED_ORIGINS"))
+    frontend_dist = dist_dir if dist_dir is not None else DEFAULT_DIST_DIR
+
+    jobs = JobManager(
+        sync_dir_fn=get_sync_dir,
+        state_fn=get_state,
+        domain_fn=get_domain,
+        api_key_fn=get_api_key,
+        style_limit_fn=get_style_limit,
+    )
+    remote_login = RemoteLoginManager(jobs.browser_lock)
+
+    app = FastAPI(title="Vinted Publisher API", version="0.2.0")
+
+    import inspect
+
+    cors_kwargs: dict[str, Any] = {
+        "allow_origins": origins,
+        "allow_credentials": False,
+        "allow_methods": ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+        "allow_headers": ["Authorization", "Content-Type", "Accept", "Cache-Control"],
+    }
+    if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+        cors_kwargs["allow_private_network"] = True
+
+    # PNA middleware wraps CORS so older Starlette versions also return Access-Control-Allow-Private-Network
+    app.add_middleware(CORSMiddleware, **cors_kwargs)
+    app.add_middleware(PrivateNetworkAccessMiddleware)
+
+    def _is_loopback(request: Request) -> bool:
+        host = (request.client.host if request.client else "") or ""
+        return host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
+    def require_auth(request: Request):
+        token = get_web_token()
+        if not token:
+            if _is_loopback(request):
+                return
+            raise HTTPException(
+                status_code=401,
+                detail="WEB_API_TOKEN non configurato in .env: accesso remoto negato.",
+            )
+        header = request.headers.get("authorization", "")
+        if not header.lower().startswith("bearer "):
+            raise HTTPException(status_code=401, detail="Token Bearer mancante.")
+        provided = header[7:].strip()
+        if not hmac.compare_digest(provided, token):
+            raise HTTPException(status_code=401, detail="Token API non valido.")
+
+    def require_media_auth(request: Request, resource: str, mt: str | None):
+        token = get_web_token()
+        if not token:
+            if _is_loopback(request):
+                return
+            raise HTTPException(status_code=401, detail="WEB_API_TOKEN non configurato.")
+        header = request.headers.get("authorization", "")
+        if header.lower().startswith("bearer ") and hmac.compare_digest(header[7:].strip(), token):
+            return
+        if verify_media_token(token, resource, mt):
+            return
+        raise HTTPException(status_code=401, detail="Accesso media non autorizzato.")
+
+    def _media_query(resource: str) -> str:
+        token = get_web_token()
+        if not token:
+            return ""
+        return f"mt={sign_media_token(token, resource)}"
+
+    def _serialize_item(folder: str, rec: dict[str, Any] | None, sync: Path) -> dict[str, Any]:
+        photos = resolve_folder_photos(sync, folder)
+        photo_items = []
+        for idx, p in enumerate(photos):
+            res_id = f"photo:{folder}/{p.name}"
+            mq = _media_query(res_id)
+            q_full = f"?{mq}" if mq else ""
+            q_thumb = f"?thumb=1&{mq}" if mq else "?thumb=1"
+            photo_items.append(
+                {
+                    "index": idx,
+                    "filename": p.name,
+                    "url": f"/api/media/photo/{folder}/{p.name}{q_full}",
+                    "thumb_url": f"/api/media/photo/{folder}/{p.name}{q_thumb}",
+                }
+            )
+
+        shot = draft_screenshot_path(folder)
+        shot_url = None
+        if shot.exists():
+            res_id = f"screenshot:{folder}"
+            mq = _media_query(res_id)
+            shot_url = f"/api/media/screenshot/{folder}" + (f"?{mq}" if mq else "")
+
+        if rec:
+            status = rec.get("status", Status.PENDING.value)
+            listing_data = rec.get("listing_data")
+            listing_id = rec.get("listing_id")
+            processed_at = rec.get("processed_at", "")
+        else:
+            status = "new"
+            listing_data = None
+            listing_id = None
+            processed_at = ""
+
+        return {
+            "folder": folder,
+            "status": status,
+            "listing_data": listing_data,
+            "listing_id": listing_id,
+            "processed_at": processed_at,
+            "photo_count": len(photo_items),
+            "photos": photo_items,
+            "draft_screenshot_url": shot_url,
+            "has_files": len(photo_items) > 0,
+        }
+
+    def _collect_all_items() -> list[dict[str, Any]]:
+        sync = get_sync_dir()
+        state = get_state()
+        processed = state.all_processed()
+        scanned = {it.folder: it for it in scan_directory(sync)}
+        all_folders = sorted(set(processed.keys()) | set(scanned.keys()))
+        items = [_serialize_item(f, processed.get(f), sync) for f in all_folders]
+        # Sort newest processed first, keeping unanalyzed new folders near top
+        items.sort(key=lambda x: (x["status"] != "new", x["processed_at"] or "", x["folder"]), reverse=True)
+        # Put 'new' first cleanly
+        new_items = [x for x in items if x["status"] == "new"]
+        other_items = [x for x in items if x["status"] != "new"]
+        other_items.sort(key=lambda x: x["processed_at"] or "", reverse=True)
+        return new_items + other_items
+
+    # --- Public Health ---
+
+    @app.get("/api/health")
+    def health():
+        return {
+            "ok": True,
+            "version": "0.2.0",
+            "auth_required": bool(get_web_token()),
+            "domain": get_domain(),
+            "display": os.getenv("DISPLAY") or None,
+            "heif_supported": HEIF_SUPPORTED,
+            "timestamp": datetime.now().isoformat(),
+        }
+
+    # --- Overview ---
+
+    @app.get("/api/overview", dependencies=[Depends(require_auth)])
+    def overview():
+        items = _collect_all_items()
+        counts = {
+            "total": len(items),
+            "new": 0,
+            "pending": 0,
+            "analyzed": 0,
+            "approved": 0,
+            "draft": 0,
+            "published": 0,
+            "skipped": 0,
+        }
+        for it in items:
+            st = it["status"]
+            if st in counts:
+                counts[st] += 1
+        state = get_state()
+        style_meta = state.get_style_meta()
+        snap = jobs.snapshot()
+        return {
+            "counts": counts,
+            "config": {
+                "domain": get_domain(),
+                "default_mode": os.getenv("DEFAULT_MODE", "draft"),
+                "sync_dir": str(get_sync_dir()),
+                "sync_dir_exists": get_sync_dir().exists(),
+                "style_sample_size": get_style_limit(),
+                "gemini_configured": bool(get_api_key()),
+                "display": os.getenv("DISPLAY") or None,
+                "heif_supported": HEIF_SUPPORTED,
+            },
+            "style": {
+                "count": len(style_meta["listings"]),
+                "fetched_at": style_meta["fetched_at"],
+            },
+            "job": snap["job"],
+            "last_session": snap["last_session"],
+            "remote_login": remote_login.status(),
+        }
+
+    # --- Inventory Items ---
+
+    @app.get("/api/items", dependencies=[Depends(require_auth)])
+    def list_items(status: str | None = Query(default=None), q: str | None = Query(default=None)):
+        items = _collect_all_items()
+        if status and status != "all":
+            items = [it for it in items if it["status"] == status]
+        if q:
+            needle = q.strip().lower()
+            items = [
+                it
+                for it in items
+                if needle in it["folder"].lower()
+                or needle in ((it.get("listing_data") or {}).get("title") or "").lower()
+                or needle in ((it.get("listing_data") or {}).get("brand") or "").lower()
+            ]
+        return {"items": items}
+
+    @app.get("/api/items/{folder}", dependencies=[Depends(require_auth)])
+    def get_item(folder: str):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        sync = get_sync_dir()
+        state = get_state()
+        rec = state.get_processed(folder)
+        photos = resolve_folder_photos(sync, folder)
+        if rec is None and not photos:
+            raise HTTPException(status_code=404, detail="Articolo non trovato.")
+        return _serialize_item(folder, rec, sync)
+
+    @app.patch("/api/items/{folder}", dependencies=[Depends(require_auth)])
+    def patch_item(folder: str, body: ItemPatchRequest):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        sync = get_sync_dir()
+        state = get_state()
+        existing = state.get_processed(folder)
+        photos = resolve_folder_photos(sync, folder)
+        if existing is None and not photos:
+            raise HTTPException(status_code=404, detail="Articolo non trovato.")
+
+        new_status: Status | None = None
+        if body.status is not None:
+            try:
+                new_status = Status(body.status)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"Stato non valido: {body.status}")
+
+        new_ld: ListingData | None = None
+        if body.listing_data is not None:
+            base = ListingData.from_dict(existing["listing_data"]) if existing and existing.get("listing_data") else ListingData()
+            updates = body.listing_data.model_dump(exclude_unset=True)
+            for k, v in updates.items():
+                setattr(base, k, v)
+            new_ld = base
+            if new_status is None and (existing is None or existing.get("status") == Status.PENDING.value):
+                new_status = Status.ANALYZED
+
+        updated = state.update(folder, status=new_status, listing_data=new_ld)
+        return _serialize_item(folder, updated, sync)
+
+    @app.post("/api/items/{folder}/reset", dependencies=[Depends(require_auth)])
+    def reset_item(folder: str):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        state = get_state()
+        removed = state.remove(folder)
+        sync = get_sync_dir()
+        return {"reset": removed, "item": _serialize_item(folder, None, sync)}
+
+    @app.delete("/api/items/{folder}", dependencies=[Depends(require_auth)])
+    def delete_item(folder: str, delete_files: bool = Query(default=False)):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        state = get_state()
+        state.remove(folder)
+        deleted_files = False
+        if delete_files:
+            sync = get_sync_dir()
+            sub = sync / folder
+            if sub.is_dir():
+                shutil.rmtree(sub)
+                deleted_files = True
+            else:
+                for p in resolve_folder_photos(sync, folder):
+                    p.unlink(missing_ok=True)
+                    deleted_files = True
+        shot = draft_screenshot_path(folder)
+        shot.unlink(missing_ok=True)
+        return {"deleted": True, "deleted_files": deleted_files}
+
+    # --- Direct Upload & Photo Management ---
+
+    @app.post("/api/upload", dependencies=[Depends(require_auth)])
+    async def upload_item(
+        files: list[UploadFile] = File(...),
+        folder: str | None = Form(default=None),
+    ):
+        raw_files: list[tuple[str, bytes]] = []
+        for f in files:
+            content = await f.read()
+            raw_files.append((f.filename or "foto.jpg", content))
+        try:
+            saved_folder, saved_paths = save_uploaded_photos(get_sync_dir(), folder, raw_files)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        state = get_state()
+        return {
+            "folder": saved_folder,
+            "uploaded": len(saved_paths),
+            "item": _serialize_item(saved_folder, state.get_processed(saved_folder), get_sync_dir()),
+        }
+
+    @app.post("/api/items/{folder}/photos", dependencies=[Depends(require_auth)])
+    async def add_photos(folder: str, files: list[UploadFile] = File(...)):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        raw_files: list[tuple[str, bytes]] = []
+        for f in files:
+            raw_files.append((f.filename or "foto.jpg", await f.read()))
+        try:
+            saved_folder, saved_paths = save_uploaded_photos(get_sync_dir(), folder, raw_files)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        state = get_state()
+        return {
+            "folder": saved_folder,
+            "uploaded": len(saved_paths),
+            "item": _serialize_item(saved_folder, state.get_processed(saved_folder), get_sync_dir()),
+        }
+
+    @app.delete("/api/items/{folder}/photos/{filename}", dependencies=[Depends(require_auth)])
+    def delete_photo(folder: str, filename: str):
+        sync = get_sync_dir()
+        try:
+            target = resolve_photo_path(sync, folder, filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not target or not target.exists():
+            raise HTTPException(status_code=404, detail="Foto non trovata.")
+        old_photos = resolve_folder_photos(sync, folder)
+        removed_idx = next((i for i, p in enumerate(old_photos) if p.name == filename), None)
+        target.unlink()
+
+        # Re-index photo_order if present
+        state = get_state()
+        rec = state.get_processed(folder)
+        if rec and rec.get("listing_data") and removed_idx is not None:
+            ld = ListingData.from_dict(rec["listing_data"])
+            if ld.photo_order:
+                new_order = []
+                for idx in ld.photo_order:
+                    if idx == removed_idx:
+                        continue
+                    new_order.append(idx - 1 if idx > removed_idx else idx)
+                ld.photo_order = new_order
+                state.update(folder, listing_data=ld)
+        return {"deleted": True, "item": _serialize_item(folder, state.get_processed(folder), sync)}
+
+    # --- Protected Media Endpoints ---
+
+    @app.get("/api/media/photo/{folder}/{filename}")
+    def serve_photo(
+        request: Request,
+        folder: str,
+        filename: str,
+        thumb: bool = Query(default=False),
+        mt: str | None = Query(default=None),
+    ):
+        try:
+            folder = validate_segment(folder)
+            filename = validate_segment(filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        require_media_auth(request, f"photo:{folder}/{filename}", mt)
+        path = resolve_photo_path(get_sync_dir(), folder, filename)
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="Foto non trovata.")
+        if thumb:
+            try:
+                tpath = ensure_thumbnail(path, folder)
+                return FileResponse(tpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+            except Exception:
+                pass
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=300"})
+
+    @app.get("/api/media/screenshot/{folder}")
+    def serve_screenshot(
+        request: Request,
+        folder: str,
+        mt: str | None = Query(default=None),
+    ):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        require_media_auth(request, f"screenshot:{folder}", mt)
+        shot = draft_screenshot_path(folder)
+        if not shot.exists():
+            raise HTTPException(status_code=404, detail="Screenshot bozza non disponibile.")
+        return FileResponse(shot, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+    # --- Style Cache ---
+
+    @app.get("/api/style", dependencies=[Depends(require_auth)])
+    def get_style():
+        meta = get_state().get_style_meta()
+        return {
+            "listings": meta["listings"],
+            "fetched_at": meta["fetched_at"],
+            "sample_size": get_style_limit(),
+        }
+
+    # --- Jobs & SSE ---
+
+    @app.get("/api/jobs/current", dependencies=[Depends(require_auth)])
+    def jobs_current():
+        return jobs.snapshot()
+
+    @app.get("/api/jobs/stream", dependencies=[Depends(require_auth)])
+    async def jobs_stream(request: Request):
+        loop = asyncio.get_running_loop()
+        job, replay, q = jobs.subscribe(loop)
+
+        async def event_gen():
+            try:
+                init_payload = {
+                    "job": job,
+                    "events": replay,
+                    "last_dry_run": jobs.last_dry_run,
+                    "last_dry_run_at": jobs.last_dry_run_at,
+                }
+                yield f"event: snapshot\ndata: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                        yield f"event: message\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                jobs.unsubscribe(loop, q)
+
+        return StreamingResponse(
+            event_gen(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.post("/api/jobs/scan", dependencies=[Depends(require_auth)])
+    def run_scan_job(body: ScanJobRequest):
+        try:
+            job = jobs.start_scan(body.folders)
+            return {"job": job}
+        except JobBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/jobs/publish", dependencies=[Depends(require_auth)])
+    def run_publish_job(body: PublishJobRequest):
+        folders = body.folders
+        if not folders:
+            # Default: all currently approved items
+            state = get_state()
+            folders = [
+                k for k, v in state.all_processed().items() if v.get("status") == Status.APPROVED.value
+            ]
+        if not folders:
+            raise HTTPException(status_code=400, detail="Nessun articolo selezionato o approvato.")
+        try:
+            job = jobs.start_publish(folders, draft=body.draft)
+            return {"job": job}
+        except JobBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/jobs/republish", dependencies=[Depends(require_auth)])
+    def run_republish_job(body: RepublishJobRequest):
+        only_clean = [str(i).strip() for i in (body.only or []) if str(i).strip().isdigit()]
+        try:
+            job = jobs.start_republish(
+                dry_run=body.dry_run,
+                limit=body.limit,
+                only=only_clean or None,
+            )
+            return {"job": job}
+        except JobBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/jobs/fetch-style", dependencies=[Depends(require_auth)])
+    def run_fetch_style_job(body: FetchStyleRequest):
+        try:
+            job = jobs.start_fetch_style(body.limit)
+            return {"job": job}
+        except JobBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/jobs/stop", dependencies=[Depends(require_auth)])
+    def stop_job():
+        stopped = jobs.stop()
+        return {"stopped": stopped}
+
+    # --- Session & Oracle Remote Login ---
+
+    @app.get("/api/session/status", dependencies=[Depends(require_auth)])
+    def session_status():
+        return {
+            "session": jobs.last_session,
+            "remote_login": remote_login.status(),
+            "busy": jobs.is_running(),
+        }
+
+    @app.post("/api/session/check", dependencies=[Depends(require_auth)])
+    def session_check():
+        try:
+            job = jobs.start_session_check()
+            return {"job": job}
+        except JobBusyError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/session/login/start", dependencies=[Depends(require_auth)])
+    def login_start():
+        try:
+            st = remote_login.start(get_domain())
+            return {"remote_login": st}
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/session/login/complete", dependencies=[Depends(require_auth)])
+    def login_complete():
+        res = remote_login.complete()
+        jobs.last_session = res
+        return {"session": res, "remote_login": remote_login.status()}
+
+    @app.post("/api/session/login/stop", dependencies=[Depends(require_auth)])
+    def login_stop():
+        st = remote_login.stop()
+        return {"remote_login": st}
+
+    # --- Optional Local Static Frontend Fallback ---
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_frontend(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Endpoint non trovato.")
+        index_html = frontend_dist / "index.html"
+        if index_html.exists():
+            if full_path:
+                candidate = (frontend_dist / full_path).resolve()
+                try:
+                    candidate.relative_to(frontend_dist.resolve())
+                    if candidate.is_file():
+                        return FileResponse(candidate)
+                except ValueError:
+                    pass
+            return FileResponse(index_html)
+        if LEGACY_HTML_PATH.exists():
+            return HTMLResponse(LEGACY_HTML_PATH.read_text(encoding="utf-8"))
+        return HTMLResponse("<h1>Vinted Publisher API attivo</h1><p>Apri la PWA su GitHub Pages o esegui npm run build in frontend/.</p>")
+
+    return app
 
 
-def serve(port: int = 8765):
-    print(f"Apri http://127.0.0.1:{port}  (Ctrl+C per chiudere)")
-    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+def serve(port: int = 8765, host: str = "127.0.0.1"):
+    """Start the FastAPI web server (used by `vinted web`)."""
+    print(f"Vinted Publisher API attiva su http://{host}:{port}  (Ctrl+C per chiudere)")
+    uvicorn.run(create_app(), host=host, port=port, log_level="info")

@@ -6,6 +6,7 @@ from google import genai
 from google.genai import types
 
 from .models import ListingData
+from .media import ensure_jpeg_compatible
 
 
 def _build_style_block(style_examples: list[dict]) -> str:
@@ -56,7 +57,8 @@ Rispondi SOLO con JSON valido, nessun testo aggiuntivo:
 
     parts: list[types.Part] = []
     for p in photos[:10]:
-        parts.append(types.Part.from_bytes(data=p.read_bytes(), mime_type=_mime(p)))
+        compatible = ensure_jpeg_compatible(p)
+        parts.append(types.Part.from_bytes(data=compatible.read_bytes(), mime_type=_mime(compatible)))
     parts.append(types.Part.from_text(text="Analizza queste foto e genera l'inserzione Vinted."))
 
     response = client.models.generate_content(

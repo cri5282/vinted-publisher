@@ -1,0 +1,315 @@
+import type {
+  HealthResponse,
+  InventoryItem,
+  JobEvent,
+  JobRecord,
+  JobSnapshot,
+  ListingData,
+  OverviewResponse,
+  RemoteLoginStatus,
+  ServerConfig,
+  SessionInfo,
+  StyleResponse,
+} from "./types";
+
+const STORAGE_KEY = "vinted_publisher_server_v1";
+
+export class ApiError extends Error {
+  status: number;
+  isNetwork: boolean;
+  isAuth: boolean;
+  isBusy: boolean;
+
+  constructor(message: string, status = 0, isNetwork = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.isNetwork = isNetwork;
+    this.isAuth = status === 401 || status === 403;
+    this.isBusy = status === 409;
+  }
+}
+
+export function defaultBaseUrl(): string {
+  const envUrl = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (envUrl) return envUrl;
+  // When opened directly on localhost/127.0.0.1 (vinted web or vite dev proxy), use same-origin
+  if (
+    typeof window !== "undefined" &&
+    (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+  ) {
+    return "";
+  }
+  return "";
+}
+
+export function loadServerConfig(): ServerConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<ServerConfig>;
+      return {
+        baseUrl: (parsed.baseUrl ?? defaultBaseUrl()).trim().replace(/\/+$/, ""),
+        token: (parsed.token ?? "").trim(),
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { baseUrl: defaultBaseUrl(), token: "" };
+}
+
+export function saveServerConfig(cfg: ServerConfig): ServerConfig {
+  const normalized: ServerConfig = {
+    baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ""),
+    token: cfg.token.trim(),
+  };
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function resolveMediaUrl(config: ServerConfig, path: string | null | undefined): string {
+  if (!path) return "";
+  if (path.startsWith("http://") || path.startsWith("https://")) return path;
+  return `${config.baseUrl}${path}`;
+}
+
+export function isHostedRemotely(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";
+}
+
+function buildHeaders(config: ServerConfig, extra?: Record<string, string>): Headers {
+  const headers = new Headers(extra);
+  if (config.token) {
+    headers.set("Authorization", `Bearer ${config.token}`);
+  }
+  return headers;
+}
+
+async function request<T>(
+  config: ServerConfig,
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  if (isHostedRemotely() && !config.baseUrl) {
+    throw new ApiError("Configura l'URL HTTPS del server Oracle per collegarti.", 0, true);
+  }
+  const url = `${config.baseUrl}${path}`;
+  const isFormData = init.body instanceof FormData;
+  const headers = buildHeaders(
+    config,
+    isFormData ? undefined : { "Content-Type": "application/json" },
+  );
+  if (init.headers) {
+    new Headers(init.headers).forEach((v, k) => headers.set(k, v));
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, headers, mode: "cors" });
+  } catch {
+    throw new ApiError(
+      "Server Oracle non raggiungibile. Verifica che Tailscale sia attivo sul dispositivo.",
+      0,
+      true,
+    );
+  }
+
+  if (!resp.ok) {
+    let detail = `Errore HTTP ${resp.status}`;
+    try {
+      const data = await resp.json();
+      if (data?.detail) detail = String(data.detail);
+      else if (data?.error) detail = String(data.error);
+    } catch {
+      // ignore json parse failure
+    }
+    throw new ApiError(detail, resp.status, false);
+  }
+
+  return (await resp.json()) as T;
+}
+
+export const api = {
+  health: (cfg: ServerConfig) => request<HealthResponse>(cfg, "/api/health"),
+  overview: (cfg: ServerConfig) => request<OverviewResponse>(cfg, "/api/overview"),
+  listItems: (cfg: ServerConfig, status?: string, q?: string) => {
+    const params = new URLSearchParams();
+    if (status && status !== "all") params.set("status", status);
+    if (q?.trim()) params.set("q", q.trim());
+    const qs = params.toString();
+    return request<{ items: InventoryItem[] }>(cfg, `/api/items${qs ? `?${qs}` : ""}`);
+  },
+  getItem: (cfg: ServerConfig, folder: string) =>
+    request<InventoryItem>(cfg, `/api/items/${encodeURIComponent(folder)}`),
+  patchItem: (
+    cfg: ServerConfig,
+    folder: string,
+    payload: { status?: string; listing_data?: Partial<ListingData> },
+  ) =>
+    request<InventoryItem>(cfg, `/api/items/${encodeURIComponent(folder)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  resetItem: (cfg: ServerConfig, folder: string) =>
+    request<{ reset: boolean; item: InventoryItem }>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/reset`,
+      { method: "POST" },
+    ),
+  deleteItem: (cfg: ServerConfig, folder: string, deleteFiles = false) =>
+    request<{ deleted: boolean; deleted_files: boolean }>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}?delete_files=${deleteFiles ? "true" : "false"}`,
+      { method: "DELETE" },
+    ),
+  uploadPhotos: (cfg: ServerConfig, files: File[], folder?: string) => {
+    const fd = new FormData();
+    if (folder?.trim()) fd.append("folder", folder.trim());
+    for (const f of files) fd.append("files", f);
+    return request<{ folder: string; uploaded: number; item: InventoryItem }>(cfg, "/api/upload", {
+      method: "POST",
+      body: fd,
+    });
+  },
+  addPhotos: (cfg: ServerConfig, folder: string, files: File[]) => {
+    const fd = new FormData();
+    for (const f of files) fd.append("files", f);
+    return request<{ folder: string; uploaded: number; item: InventoryItem }>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/photos`,
+      { method: "POST", body: fd },
+    );
+  },
+  deletePhoto: (cfg: ServerConfig, folder: string, filename: string) =>
+    request<{ deleted: boolean; item: InventoryItem }>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/photos/${encodeURIComponent(filename)}`,
+      { method: "DELETE" },
+    ),
+  getStyle: (cfg: ServerConfig) => request<StyleResponse>(cfg, "/api/style"),
+  getCurrentJob: (cfg: ServerConfig) => request<JobSnapshot>(cfg, "/api/jobs/current"),
+  startScan: (cfg: ServerConfig, folders?: string[]) =>
+    request<{ job: JobRecord }>(cfg, "/api/jobs/scan", {
+      method: "POST",
+      body: JSON.stringify({ folders: folders ?? null }),
+    }),
+  startPublish: (cfg: ServerConfig, folders: string[], draft: boolean) =>
+    request<{ job: JobRecord }>(cfg, "/api/jobs/publish", {
+      method: "POST",
+      body: JSON.stringify({ folders, draft }),
+    }),
+  startRepublish: (
+    cfg: ServerConfig,
+    opts: { dry_run: boolean; limit?: number | null; only?: string[] | null },
+  ) =>
+    request<{ job: JobRecord }>(cfg, "/api/jobs/republish", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  startFetchStyle: (cfg: ServerConfig, limit?: number | null) =>
+    request<{ job: JobRecord }>(cfg, "/api/jobs/fetch-style", {
+      method: "POST",
+      body: JSON.stringify({ limit: limit ?? null }),
+    }),
+  stopJob: (cfg: ServerConfig) =>
+    request<{ stopped: boolean }>(cfg, "/api/jobs/stop", { method: "POST" }),
+  sessionStatus: (cfg: ServerConfig) =>
+    request<{ session: SessionInfo | null; remote_login: RemoteLoginStatus; busy: boolean }>(
+      cfg,
+      "/api/session/status",
+    ),
+  checkSession: (cfg: ServerConfig) =>
+    request<{ job: JobRecord }>(cfg, "/api/session/check", { method: "POST" }),
+  startRemoteLogin: (cfg: ServerConfig) =>
+    request<{ remote_login: RemoteLoginStatus }>(cfg, "/api/session/login/start", {
+      method: "POST",
+    }),
+  completeRemoteLogin: (cfg: ServerConfig) =>
+    request<{ session: SessionInfo; remote_login: RemoteLoginStatus }>(
+      cfg,
+      "/api/session/login/complete",
+      { method: "POST" },
+    ),
+  stopRemoteLogin: (cfg: ServerConfig) =>
+    request<{ remote_login: RemoteLoginStatus }>(cfg, "/api/session/login/stop", {
+      method: "POST",
+    }),
+};
+
+/**
+ * Authenticated cross-origin SSE stream over fetch() ReadableStream.
+ * Works cleanly between GitHub Pages (HTTPS) and Oracle Tailscale backend with Bearer auth.
+ */
+export async function streamJobs(
+  config: ServerConfig,
+  handlers: {
+    onSnapshot: (snap: JobSnapshot) => void;
+    onEvent: (ev: JobEvent) => void;
+    onError: (err: ApiError) => void;
+  },
+  signal: AbortSignal,
+): Promise<void> {
+  if (isHostedRemotely() && !config.baseUrl) return;
+  const url = `${config.baseUrl}/api/jobs/stream`;
+  const headers = buildHeaders(config, { Accept: "text/event-stream" });
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, { headers, signal, mode: "cors", cache: "no-store" });
+  } catch {
+    if (!signal.aborted) {
+      handlers.onError(new ApiError("Stream SSE interrotto: server non raggiungibile.", 0, true));
+    }
+    return;
+  }
+
+  if (!resp.ok || !resp.body) {
+    handlers.onError(new ApiError(`Stream SSE rifiutato (${resp.status}).`, resp.status));
+    return;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let sepIdx: number;
+      while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        if (!block.trim() || block.startsWith(":")) continue;
+
+        let evName = "message";
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event:")) evName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+        }
+        const raw = dataLines.join("\n");
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          if (evName === "snapshot") handlers.onSnapshot(parsed as JobSnapshot);
+          else handlers.onEvent(parsed as JobEvent);
+        } catch {
+          // ignore malformed frames
+        }
+      }
+    }
+  } catch {
+    if (!signal.aborted) {
+      handlers.onError(new ApiError("Connessione live persa.", 0, true));
+    }
+  }
+}

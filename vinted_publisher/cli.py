@@ -255,11 +255,12 @@ def republish(headed: bool, dry_run: bool, limit: int | None, only: str | None):
 
 
 @cli.command()
+@click.option("--host", default="127.0.0.1", help="Indirizzo di bind (usa 127.0.0.1 dietro tailscale serve)")
 @click.option("--port", default=8765, help="Porta locale")
-def web(port: int):
-    """Apri l'interfaccia web per la ripubblicazione."""
+def web(host: str, port: int):
+    """Avvia il server API e l'interfaccia web."""
     from .web import serve
-    serve(port)
+    serve(port=port, host=host)
 
 
 @cli.command()

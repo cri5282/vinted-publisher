@@ -1,0 +1,443 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  CheckSquare,
+  ExternalLink,
+  Eye,
+  Send,
+  ShieldAlert,
+  Square,
+  SquareCheck,
+} from "lucide-react";
+import { resolveMediaUrl } from "../api";
+import { SeamProgress } from "../components/SeamProgress";
+import type {
+  InventoryItem,
+  JobEvent,
+  JobRecord,
+  OverviewResponse,
+  ServerConfig,
+} from "../types";
+import { formatEuro, isHttpUrl, orderedItemPhotos } from "../utils";
+
+interface PubblicaViewProps {
+  config: ServerConfig;
+  overview: OverviewResponse | null;
+  items: InventoryItem[];
+  job: JobRecord | null;
+  events: JobEvent[];
+  onStartPublish: (folders: string[], draft: boolean) => void;
+  onStopJob: () => void;
+  onSelectItem: (item: InventoryItem) => void;
+}
+
+interface PublishItemState {
+  folder: string;
+  title: string;
+  price?: number;
+  state: "work" | "ok" | "err";
+  message: string;
+  listing_id?: string;
+  has_screenshot?: boolean;
+}
+
+export function PubblicaView({
+  config,
+  overview,
+  items,
+  job,
+  events,
+  onStartPublish,
+  onStopJob,
+  onSelectItem,
+}: PubblicaViewProps) {
+  const approvedItems = useMemo(
+    () => items.filter((it) => it.status === "approved"),
+    [items],
+  );
+  const draftItems = useMemo(
+    () => items.filter((it) => it.status === "draft" && it.draft_screenshot_url),
+    [items],
+  );
+
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [mode, setMode] = useState<"draft" | "publish">(
+    overview?.config.default_mode === "publish" ? "publish" : "draft",
+  );
+  const [armed, setArmed] = useState(false);
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelected(new Set(approvedItems.map((i) => i.folder)));
+  }, [approvedItems.length]);
+
+  useEffect(() => {
+    setArmed(false);
+  }, [mode, selected.size]);
+
+  const isPublishing = job?.status === "running" && job.kind === "publish";
+  const anyRunning = job?.status === "running";
+
+  const live = useMemo(() => {
+    if (!job || job.kind !== "publish") return null;
+    let total = 0;
+    let countdown = 0;
+    const map = new Map<string, PublishItemState>();
+    for (const ev of events) {
+      if (ev.type === "publish_total") total = Number(ev.payload.total || 0);
+      if (ev.type === "delay") countdown = Number(ev.payload.remaining || 0);
+      if (ev.type === "publish_item") {
+        const folder = String(ev.payload.folder || "");
+        map.set(folder, {
+          folder,
+          title: String(ev.payload.title || folder),
+          price: typeof ev.payload.price === "number" ? ev.payload.price : undefined,
+          state: (ev.payload.state as "work" | "ok" | "err") || "work",
+          message: String(ev.payload.message || ""),
+          listing_id: ev.payload.listing_id ? String(ev.payload.listing_id) : undefined,
+          has_screenshot: Boolean(ev.payload.has_screenshot),
+        });
+      }
+    }
+    const list = Array.from(map.values());
+    const done = list.filter((x) => x.state !== "work").length;
+    const pct = total > 0 ? Math.round((done / total) * 100) : isPublishing ? 8 : 0;
+    return { total, done, pct, countdown, list };
+  }, [job, events, isPublishing]);
+
+  function toggleOne(folder: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+  }
+
+  function handleLaunch() {
+    const folders = approvedItems.filter((i) => selected.has(i.folder)).map((i) => i.folder);
+    if (!folders.length) return;
+    if (mode === "publish" && !armed) {
+      setArmed(true);
+      return;
+    }
+    setArmed(false);
+    onStartPublish(folders, mode === "draft");
+  }
+
+  return (
+    <div className="space-y-6">
+      <header>
+        <h1 className="font-display text-3xl font-extrabold leading-tight sm:text-4xl">
+          Pubblica su Vinted
+        </h1>
+        <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
+          Invia gli annunci approvati uno alla volta, con pause casuali anti-limite sul server Oracle.
+        </p>
+      </header>
+
+      <div className="grid gap-6 lg:grid-cols-[320px_1fr] lg:items-start">
+        {/* Control Panel */}
+        <section className="paper-card p-5 space-y-5 lg:sticky lg:top-6">
+          <fieldset className="space-y-2.5">
+            <legend className="field-label">Modalità</legend>
+
+            <label
+              className="flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors"
+              style={{
+                borderColor: mode === "draft" ? "var(--thread)" : "var(--line)",
+                background: mode === "draft" ? "var(--thread-soft)" : "var(--surface)",
+              }}
+            >
+              <input
+                type="radio"
+                name="pub-mode"
+                checked={mode === "draft"}
+                onChange={() => setMode("draft")}
+                className="mt-1"
+                style={{ accentColor: "var(--thread)" }}
+              />
+              <div>
+                <div className="text-sm font-bold">Bozza (screenshot di controllo)</div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  Compila il modulo su Vinted e salva lo screenshot prima del click finale.
+                </p>
+              </div>
+            </label>
+
+            <label
+              className="flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors"
+              style={{
+                borderColor: mode === "publish" ? "var(--err)" : "var(--line)",
+                background: mode === "publish" ? "var(--err-soft)" : "var(--surface)",
+              }}
+            >
+              <input
+                type="radio"
+                name="pub-mode"
+                checked={mode === "publish"}
+                onChange={() => setMode("publish")}
+                className="mt-1"
+                style={{ accentColor: "var(--err)" }}
+              />
+              <div>
+                <div className="text-sm font-bold">Pubblica subito</div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  Mette online gli annunci reali sul tuo profilo Vinted.
+                </p>
+              </div>
+            </label>
+          </fieldset>
+
+          {armed && (
+            <div
+              className="flex items-start gap-2.5 rounded-lg p-3 text-xs font-bold"
+              style={{ background: "var(--err-soft)", color: "var(--err)" }}
+            >
+              <ShieldAlert size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" />
+              <span>
+                Confermi la pubblicazione reale di {selected.size}{" "}
+                {selected.size === 1 ? "annuncio" : "annunci"} su Vinted?
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={anyRunning || selected.size === 0}
+              onClick={handleLaunch}
+              className={`btn flex-1 ${armed ? "btn-danger" : "btn-primary"}`}
+            >
+              <Send size={15} strokeWidth={1.75} />
+              {armed
+                ? "Conferma pubblicazione"
+                : mode === "draft"
+                  ? `Genera bozze (${selected.size})`
+                  : `Pubblica (${selected.size})`}
+            </button>
+            {isPublishing && (
+              <button type="button" className="btn btn-ghost" onClick={onStopJob}>
+                <Square size={14} strokeWidth={2} />
+                Stop
+              </button>
+            )}
+          </div>
+        </section>
+
+        {/* Queue + Live Progress + Draft Screenshots */}
+        <div className="space-y-6">
+          {live && (
+            <section className="paper-card p-5 space-y-4">
+              <div className="flex items-baseline justify-between gap-3">
+                <h2 className="font-display text-lg font-bold">
+                  {isPublishing ? "Pubblicazione in corso" : "Ultima sessione di pubblicazione"}
+                </h2>
+                <span className="tabular-nums text-sm font-bold" style={{ color: "var(--muted)" }}>
+                  {live.done} di {live.total}
+                </span>
+              </div>
+              <SeamProgress
+                percent={live.pct}
+                active={isPublishing}
+                label={isPublishing ? "Automazione Playwright sul server Oracle" : "Completato"}
+                countdown={live.countdown}
+              />
+
+              <ul className="space-y-2.5">
+                {live.list.map((entry) => (
+                  <li key={entry.folder} className="hang-tag" data-state={entry.state}>
+                    <div className="flex items-baseline justify-between gap-3">
+                      <h3 className="font-display text-base font-bold">{entry.title}</h3>
+                      {entry.price !== undefined && (
+                        <span className="tabular-nums text-sm font-bold">
+                          {formatEuro(entry.price)}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className="mt-1 text-sm"
+                      style={{
+                        color:
+                          entry.state === "ok"
+                            ? "var(--ok)"
+                            : entry.state === "err"
+                              ? "var(--err)"
+                              : "var(--muted)",
+                      }}
+                    >
+                      {entry.message}
+                      {isHttpUrl(entry.listing_id) && (
+                        <>
+                          {" · "}
+                          <a
+                            href={entry.listing_id}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-bold underline"
+                            style={{ color: "var(--thread)" }}
+                          >
+                            Apri su Vinted
+                            <ExternalLink size={12} strokeWidth={1.75} />
+                          </a>
+                        </>
+                      )}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
+          {/* Approved Queue */}
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-bold">
+                Coda approvati ({approvedItems.length})
+              </h2>
+              {approvedItems.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm"
+                  onClick={() =>
+                    setSelected(
+                      selected.size === approvedItems.length
+                        ? new Set()
+                        : new Set(approvedItems.map((i) => i.folder)),
+                    )
+                  }
+                >
+                  {selected.size === approvedItems.length ? (
+                    <>
+                      <SquareCheck size={14} strokeWidth={1.75} /> Deseleziona tutti
+                    </>
+                  ) : (
+                    <>
+                      <CheckSquare size={14} strokeWidth={1.75} /> Seleziona tutti
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {approvedItems.length === 0 ? (
+              <div className="paper-panel p-8 text-center">
+                <p className="font-display text-base font-bold">Nessun capo approvato in coda</p>
+                <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
+                  Apri un capo analizzato nell&apos;Armadio, rivedi foto e dettagli e premi Approva.
+                </p>
+              </div>
+            ) : (
+              <ul className="space-y-2.5">
+                {approvedItems.map((item) => {
+                  const checked = selected.has(item.folder);
+                  const cover = orderedItemPhotos(item)[0];
+                  const ld = item.listing_data;
+                  return (
+                    <li
+                      key={item.folder}
+                      className="paper-card flex items-center gap-3.5 p-3 transition-colors"
+                      style={{
+                        borderColor: checked ? "var(--thread)" : "var(--line)",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleOne(item.folder)}
+                        aria-label={`Seleziona ${ld?.title || item.folder}`}
+                        className="h-4 w-4 shrink-0"
+                        style={{ accentColor: "var(--thread)" }}
+                      />
+                      <div
+                        className="h-16 w-14 shrink-0 overflow-hidden rounded-md border"
+                        style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+                      >
+                        {cover && (
+                          <img
+                            src={resolveMediaUrl(config, cover.thumb_url)}
+                            alt={ld?.title || item.folder}
+                            className="h-full w-full object-cover"
+                          />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-baseline justify-between gap-3">
+                          <h3 className="font-display truncate text-base font-bold">
+                            {ld?.title || item.folder}
+                          </h3>
+                          <span className="tabular-nums shrink-0 text-sm font-bold">
+                            {formatEuro(ld?.price)}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 truncate text-xs" style={{ color: "var(--muted)" }}>
+                          {[ld?.brand, ld?.size, ld?.condition, `${item.photo_count} foto`]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-subtle btn-sm shrink-0"
+                        onClick={() => onSelectItem(item)}
+                      >
+                        Modifica
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Draft Screenshots Gallery */}
+          {draftItems.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="font-display text-lg font-bold">
+                Screenshot bozze salvati ({draftItems.length})
+              </h2>
+              <div className="grid gap-3 sm:grid-cols-2">
+                {draftItems.map((item) => (
+                  <div key={item.folder} className="paper-card flex items-center justify-between gap-3 p-3.5">
+                    <div className="min-w-0">
+                      <p className="font-display truncate text-sm font-bold">
+                        {item.listing_data?.title || item.folder}
+                      </p>
+                      <p className="text-xs" style={{ color: "var(--muted)" }}>
+                        Pronto per controllo visivo
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm shrink-0"
+                      onClick={() =>
+                        setLightboxUrl(resolveMediaUrl(config, item.draft_screenshot_url))
+                      }
+                    >
+                      <Eye size={14} strokeWidth={1.75} />
+                      Apri
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* Simple Lightbox for Draft Screenshot */}
+      {lightboxUrl && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          onClick={() => setLightboxUrl(null)}
+        >
+          <div
+            className="max-h-[90dvh] w-full max-w-3xl overflow-y-auto rounded-xl bg-white p-2"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <img src={lightboxUrl} alt="Screenshot bozza Vinted" className="w-full rounded-lg" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

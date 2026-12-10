@@ -1,0 +1,410 @@
+"""Single-lock background job runner with structured JSON events and multi-client SSE replay."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import os
+from pathlib import Path
+import random
+import threading
+import time
+from typing import Any, Callable
+
+from . import ai, browser
+from .media import draft_screenshot_path, ordered_photos, resolve_folder_photos
+from .models import ListingData, StateStore, Status
+from .scanner import scan_directory
+
+
+class JobBusyError(RuntimeError):
+    """Raised when a job is requested while another browser/AI job is running."""
+
+
+class JobManager:
+    """Runs one Playwright/AI job at a time and streams structured events to any connected SSE clients."""
+
+    def __init__(
+        self,
+        *,
+        sync_dir_fn: Callable[[], Path],
+        state_fn: Callable[[], StateStore],
+        domain_fn: Callable[[], str],
+        api_key_fn: Callable[[], str],
+        style_limit_fn: Callable[[], int],
+    ):
+        self._sync_dir_fn = sync_dir_fn
+        self._state_fn = state_fn
+        self._domain_fn = domain_fn
+        self._api_key_fn = api_key_fn
+        self._style_limit_fn = style_limit_fn
+
+        self.browser_lock = threading.Lock()
+        self._meta_lock = threading.Lock()
+        self._job_seq = 0
+        self._current: dict[str, Any] | None = None
+        self._events: list[dict[str, Any]] = []
+        self._cancel_event = threading.Event()
+        self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+
+        self.last_dry_run: list[dict[str, Any]] = []
+        self.last_dry_run_at: str | None = None
+        self.last_session: dict[str, Any] | None = None
+
+    def is_running(self) -> bool:
+        with self._meta_lock:
+            return self._current is not None and self._current["status"] == "running"
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._meta_lock:
+            return {
+                "job": dict(self._current) if self._current else None,
+                "events": list(self._events),
+                "last_dry_run": list(self.last_dry_run),
+                "last_dry_run_at": self.last_dry_run_at,
+                "last_session": dict(self.last_session) if self.last_session else None,
+            }
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> tuple[dict[str, Any] | None, list[dict[str, Any]], asyncio.Queue]:
+        q: asyncio.Queue = asyncio.Queue(maxsize=512)
+        with self._meta_lock:
+            job = dict(self._current) if self._current else None
+            replay = list(self._events)
+            self._subscribers.add((loop, q))
+        return job, replay, q
+
+    def unsubscribe(self, loop: asyncio.AbstractEventLoop, q: asyncio.Queue):
+        with self._meta_lock:
+            self._subscribers.discard((loop, q))
+
+    def stop(self) -> bool:
+        if not self.is_running():
+            return False
+        self._cancel_event.set()
+        self._emit("log", message="Interruzione richiesta...")
+        return True
+
+    def _emit(self, event_type: str, **payload: Any):
+        event = {
+            "id": len(self._events) + 1,
+            "ts": datetime.now().isoformat(),
+            "type": event_type,
+            "payload": payload,
+        }
+        with self._meta_lock:
+            if self._current:
+                event["job_id"] = self._current["id"]
+                event["job_kind"] = self._current["kind"]
+            self._events.append(event)
+            # Keep bounded memory even for huge runs
+            if len(self._events) > 2000:
+                self._events = self._events[-1500:]
+            subs = list(self._subscribers)
+
+        for loop, q in subs:
+            try:
+                loop.call_soon_threadsafe(self._safe_put, q, event)
+            except RuntimeError:
+                pass
+
+    @staticmethod
+    def _safe_put(q: asyncio.Queue, item: dict[str, Any]):
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            pass
+
+    def _launch(self, kind: str, params: dict[str, Any], worker: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        if not self.browser_lock.acquire(blocking=False):
+            raise JobBusyError("Un'operazione è già in corso. Attendi il completamento o interrompila.")
+
+        self._cancel_event.clear()
+        with self._meta_lock:
+            self._job_seq += 1
+            job = {
+                "id": self._job_seq,
+                "kind": kind,
+                "params": params,
+                "status": "running",
+                "started_at": datetime.now().isoformat(),
+                "finished_at": None,
+                "summary": None,
+                "error": None,
+                "cancelled": False,
+            }
+            self._current = job
+            self._events = []
+
+        self._emit("job_started", job=dict(job))
+
+        def _runner():
+            try:
+                summary = worker()
+                cancelled = self._cancel_event.is_set()
+                with self._meta_lock:
+                    assert self._current is not None
+                    self._current["status"] = "cancelled" if cancelled else "completed"
+                    self._current["cancelled"] = cancelled
+                    self._current["finished_at"] = datetime.now().isoformat()
+                    self._current["summary"] = summary
+                    final_job = dict(self._current)
+                self._emit("job_finished", job=final_job)
+            except Exception as e:
+                with self._meta_lock:
+                    assert self._current is not None
+                    self._current["status"] = "failed"
+                    self._current["finished_at"] = datetime.now().isoformat()
+                    self._current["error"] = str(e)
+                    final_job = dict(self._current)
+                self._emit("job_finished", job=final_job)
+            finally:
+                try:
+                    self.browser_lock.release()
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_runner, daemon=True).start()
+        return dict(job)
+
+    # --- Job Starters ---
+
+    def start_scan(self, folders: list[str] | None = None) -> dict[str, Any]:
+        return self._launch("scan", {"folders": folders}, lambda: self._run_scan(folders))
+
+    def start_publish(self, folders: list[str], draft: bool = True) -> dict[str, Any]:
+        return self._launch("publish", {"folders": folders, "draft": draft}, lambda: self._run_publish(folders, draft))
+
+    def start_republish(
+        self,
+        *,
+        dry_run: bool = True,
+        limit: int | None = None,
+        only: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._launch(
+            "republish",
+            {"dry_run": dry_run, "limit": limit, "only": only},
+            lambda: self._run_republish(dry_run=dry_run, limit=limit, only=only),
+        )
+
+    def start_fetch_style(self, limit: int | None = None) -> dict[str, Any]:
+        return self._launch("fetch-style", {"limit": limit}, lambda: self._run_fetch_style(limit))
+
+    def start_session_check(self) -> dict[str, Any]:
+        return self._launch("session-check", {}, self._run_session_check)
+
+    # --- Job Implementations ---
+
+    def _run_scan(self, folders: list[str] | None) -> dict[str, Any]:
+        sync_dir = self._sync_dir_fn()
+        if not sync_dir.exists():
+            raise RuntimeError(f"Cartella SYNC_DIR non trovata: {sync_dir}")
+
+        api_key = self._api_key_fn()
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY non configurata in .env sul server Oracle.")
+
+        state = self._state_fn()
+        state.reload()
+        style = state.get_style_cache()
+
+        if folders:
+            targets = []
+            for f in folders:
+                photos = resolve_folder_photos(sync_dir, f)
+                if photos:
+                    targets.append((f, photos))
+        else:
+            scanned = scan_directory(sync_dir)
+            targets = [(it.folder, it.photos) for it in scanned if not state.is_processed(it.folder)]
+
+        total = len(targets)
+        self._emit("scan_total", total=total, has_style=bool(style))
+        if total == 0:
+            self._emit("log", message="Nessun nuovo capo da analizzare.")
+            return {"total": 0, "ok": 0, "errors": 0}
+
+        ok = 0
+        errors = 0
+        for idx, (folder, photos) in enumerate(targets, 1):
+            if self._cancel_event.is_set():
+                break
+            self._emit("scan_item", index=idx, total=total, folder=folder, state="work", message=f"Analisi AI di {len(photos)} foto...")
+            try:
+                listing = ai.analyze_and_generate(photos, style, api_key)
+                state.reload()
+                state.mark(folder, Status.ANALYZED, listing_data=listing)
+                ok += 1
+                self._emit(
+                    "scan_item",
+                    index=idx,
+                    total=total,
+                    folder=folder,
+                    state="ok",
+                    title=listing.title,
+                    price=listing.price,
+                    message="Analisi completata",
+                )
+            except Exception as e:
+                errors += 1
+                state.reload()
+                if not state.is_processed(folder):
+                    state.mark(folder, Status.PENDING)
+                self._emit("scan_item", index=idx, total=total, folder=folder, state="err", message=str(e))
+
+        return {"total": total, "ok": ok, "errors": errors}
+
+    def _run_publish(self, folders: list[str], draft: bool) -> dict[str, Any]:
+        sync_dir = self._sync_dir_fn()
+        domain = self._domain_fn()
+        state = self._state_fn()
+        state.reload()
+
+        queue: list[tuple[str, ListingData]] = []
+        for folder in folders:
+            rec = state.get_processed(folder)
+            if rec and rec.get("listing_data"):
+                queue.append((folder, ListingData.from_dict(rec["listing_data"])))
+
+        total = len(queue)
+        self._emit("publish_total", total=total, draft=draft)
+        if total == 0:
+            self._emit("log", message="Nessun articolo valido da pubblicare.")
+            return {"total": 0, "ok": 0, "errors": 0, "draft": draft}
+
+        ok = 0
+        errors = 0
+        results: list[dict[str, Any]] = []
+
+        for idx, (folder, ld) in enumerate(queue, 1):
+            if self._cancel_event.is_set():
+                break
+            photos = ordered_photos(resolve_folder_photos(sync_dir, folder), ld.photo_order)
+            if not photos:
+                errors += 1
+                self._emit("publish_item", index=idx, total=total, folder=folder, title=ld.title, state="err", message="Nessuna foto trovata nella cartella")
+                results.append({"folder": folder, "status": "error", "error": "Nessuna foto"})
+                continue
+
+            self._emit(
+                "publish_item",
+                index=idx,
+                total=total,
+                folder=folder,
+                title=ld.title,
+                price=ld.price,
+                state="work",
+                message="Compilazione bozza su Vinted..." if draft else "Pubblicazione su Vinted...",
+            )
+            try:
+                shot_path = draft_screenshot_path(folder) if draft else None
+                res = browser.create_listing(
+                    domain=domain,
+                    title=ld.title,
+                    description=ld.description,
+                    category_path=ld.category_path,
+                    brand=ld.brand,
+                    size=ld.size,
+                    condition=ld.condition,
+                    color=ld.color,
+                    price=ld.price,
+                    photos=photos,
+                    draft=draft,
+                    headed=browser.default_headed(),
+                    screenshot_path=shot_path,
+                )
+                new_status = Status.DRAFT if draft else Status.PUBLISHED
+                state.reload()
+                state.mark(folder, new_status, listing_data=ld, listing_id=res)
+                ok += 1
+                self._emit(
+                    "publish_item",
+                    index=idx,
+                    total=total,
+                    folder=folder,
+                    title=ld.title,
+                    price=ld.price,
+                    state="ok",
+                    draft=draft,
+                    listing_id=res,
+                    has_screenshot=bool(shot_path and shot_path.exists()),
+                    message="Screenshot bozza salvato" if draft else "Pubblicato su Vinted",
+                )
+                results.append({"folder": folder, "status": new_status.value, "listing_id": res})
+            except Exception as e:
+                errors += 1
+                self._emit("publish_item", index=idx, total=total, folder=folder, title=ld.title, state="err", message=str(e))
+                results.append({"folder": folder, "status": "error", "error": str(e)})
+
+            if idx < total and not self._cancel_event.is_set():
+                wait = int(round(random.uniform(15, 45)))
+                for remaining in range(wait, 0, -1):
+                    if self._cancel_event.is_set():
+                        break
+                    self._emit("delay", remaining=remaining, total=wait)
+                    time.sleep(1)
+                self._emit("delay", remaining=0, total=wait)
+
+        return {"total": total, "ok": ok, "errors": errors, "draft": draft, "results": results}
+
+    def _run_republish(self, *, dry_run: bool, limit: int | None, only: list[str] | None) -> dict[str, Any]:
+        domain = self._domain_fn()
+
+        def cb(ev: dict[str, Any]):
+            ev_type = ev.pop("type", "log")
+            self._emit(ev_type, **ev)
+
+        # Headless scraping of the wardrobe returns 0 items on Vinted: always headed
+        results = browser.republish(
+            domain=domain,
+            headed=True,
+            dry_run=dry_run,
+            limit=limit,
+            only=only or None,
+            progress_cb=cb,
+            cancel_event=self._cancel_event,
+        )
+        if dry_run:
+            with self._meta_lock:
+                self.last_dry_run = list(results)
+                self.last_dry_run_at = datetime.now().isoformat()
+
+        ok = sum(1 for r in results if r.get("status") in {"ok", "scraped (dry-run)"})
+        skipped = sum(1 for r in results if str(r.get("status", "")).startswith("skip"))
+        errors = sum(1 for r in results if str(r.get("status", "")).startswith("error"))
+        return {
+            "total": len(results),
+            "ok": ok,
+            "skipped": skipped,
+            "errors": errors,
+            "dry_run": dry_run,
+            "results": results,
+        }
+
+    def _run_fetch_style(self, limit: int | None) -> dict[str, Any]:
+        domain = self._domain_fn()
+        n = limit or self._style_limit_fn()
+
+        def cb(ev: dict[str, Any]):
+            ev_type = ev.pop("type", "log")
+            self._emit(ev_type, **ev)
+
+        listings = browser.fetch_listings(
+            domain=domain,
+            limit=n,
+            headed=browser.default_headed(),
+            progress_cb=cb,
+            cancel_event=self._cancel_event,
+        )
+        state = self._state_fn()
+        state.reload()
+        state.set_style_cache(listings)
+        return {"count": len(listings), "fetched_at": state.get_style_meta()["fetched_at"]}
+
+    def _run_session_check(self) -> dict[str, Any]:
+        domain = self._domain_fn()
+        self._emit("log", message=f"Verifica sessione su {domain}...")
+        res = browser.check_session(domain, headed=browser.default_headed())
+        with self._meta_lock:
+            self.last_session = res
+        self._emit("session_result", **res)
+        return res

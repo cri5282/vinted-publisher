@@ -1,14 +1,36 @@
 """Playwright automation for Vinted: login, scrape listings, create new listings."""
 from __future__ import annotations
 import asyncio
+from datetime import datetime
+import os
 import random
 import re
+import threading
 import time
 from pathlib import Path
+from typing import Any, Callable
 
 from playwright.async_api import async_playwright, Page, BrowserContext
 
+from .media import ensure_jpeg_compatible
+
 DATA_DIR = Path.home() / ".vinted-publisher" / "browser-data"
+
+
+def default_headed() -> bool:
+    """Use headed Chromium when VINTED_HEADED=true (default on Oracle Xvfb / desktop)."""
+    raw = os.getenv("VINTED_HEADED")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(os.getenv("DISPLAY"))
+
+
+def _emit(cb: Callable[[dict[str, Any]], None] | None, event_type: str, **payload: Any):
+    if cb:
+        try:
+            cb({"type": event_type, **payload})
+        except Exception:
+            pass
 
 
 def _delay(lo: float = 1.5, hi: float = 4.0):
@@ -54,6 +76,52 @@ async def _is_logged_in(page: Page, domain: str) -> bool:
         return await page.locator('[data-testid="header--profile-button"], a[href*="/member/"]').first.is_visible(timeout=5000)
     except Exception:
         return False
+
+
+async def _extract_member_id(page: Page) -> str | None:
+    await page.evaluate("""() => {
+        const btns = [...document.querySelectorAll('button')];
+        const avatar = btns.find(b => b.querySelector('img[src*="vinted.net"]'));
+        if (avatar) avatar.click();
+        return null;
+    }""")
+    await asyncio.sleep(1)
+    return await page.evaluate("""() => {
+        for (const a of document.querySelectorAll('a[href*="/member/"]')) {
+            const m = a.href.match(/\\/member\\/(\\d+)/);
+            if (m) return m[1];
+        }
+        return null;
+    }""")
+
+
+async def _check_session(domain: str, headed: bool | None = None) -> dict[str, Any]:
+    use_headed = default_headed() if headed is None else headed
+    checked_at = datetime.now().isoformat()
+    try:
+        async with async_playwright() as pw:
+            ctx = await _get_context(pw, headed=use_headed)
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            logged = await _is_logged_in(page, domain)
+            member_id = await _extract_member_id(page) if logged else None
+            await ctx.close()
+            return {
+                "logged_in": logged,
+                "member_id": member_id,
+                "checked_at": checked_at,
+                "error": None,
+            }
+    except Exception as e:
+        return {
+            "logged_in": False,
+            "member_id": None,
+            "checked_at": checked_at,
+            "error": str(e),
+        }
+
+
+def check_session(domain: str, headed: bool | None = None) -> dict[str, Any]:
+    return asyncio.run(_check_session(domain, headed=headed))
 
 
 # --- Login ---
@@ -339,7 +407,15 @@ async def _close_modals(page: Page):
         raise RuntimeError("popup di Vinted non riconosciuto rimasto aperto: controlla il browser")
 
 
-async def _republish_items(domain: str, headed: bool, dry_run: bool, limit: int | None = None, only: list[str] | None = None) -> list[dict]:
+async def _republish_items(
+    domain: str,
+    headed: bool,
+    dry_run: bool,
+    limit: int | None = None,
+    only: list[str] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
     tmp_dir = Path.home() / ".vinted-publisher" / "republish-tmp"
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -351,107 +427,145 @@ async def _republish_items(domain: str, headed: bool, dry_run: bool, limit: int 
             await ctx.close()
             raise RuntimeError("Non sei loggato. Esegui prima: vinted login")
 
-        # Extract member_id by opening the profile dropdown
-        member_id = await page.evaluate("""() => {
-            const btns = [...document.querySelectorAll('button')];
-            const avatar = btns.find(b => b.querySelector('img[src*="vinted.net"]'));
-            if (avatar) avatar.click();
-            return null;
-        }""")
-        await asyncio.sleep(1)
-        member_id = await page.evaluate("""() => {
-            for (const a of document.querySelectorAll('a[href*="/member/"]')) {
-                const m = a.href.match(/\\/member\\/(\\d+)/);
-                if (m) return m[1];
-            }
-            return null;
-        }""")
+        member_id = await _extract_member_id(page)
         if not member_id:
             await ctx.close()
             raise RuntimeError("Impossibile trovare il tuo member ID. Verifica il login.")
 
+        _emit(progress_cb, "log", message="Lettura annunci dal guardaroba...")
         item_ids = only or await _get_own_item_ids(page, domain, member_id)
         if limit:
             item_ids = item_ids[:limit]
         total = len(item_ids)
         print(f"Trovati {total} annunci da ripubblicare.")
+        _emit(progress_cb, "republish_total", total=total, dry_run=dry_run, item_ids=item_ids)
 
         results = []
         for i, item_id in enumerate(item_ids, 1):
+            if cancel_event and cancel_event.is_set():
+                _emit(progress_cb, "log", message="Ripubblicazione interrotta dall'utente.")
+                break
             try:
                 print(f"\n[{i}/{total}] Scraping annuncio {item_id}...")
+                _emit(progress_cb, "republish_item", index=i, total=total, id=item_id, state="work", message="Lettura dell'annuncio")
                 data = await _scrape_listing(page, domain, item_id, tmp_dir)
                 print(f"  → {data['title']} — €{data['price']:.2f}")
+                meta_info = {
+                    "id": item_id,
+                    "title": data["title"],
+                    "price": data["price"],
+                    "catalog_name": data["catalog_name"],
+                    "catalog_id": data["catalog_id"],
+                    "brand": data["brand"],
+                    "size": data["size"],
+                    "condition": data["condition"],
+                    "colors": data["colors"],
+                    "photo_count": len(data["photo_paths"]),
+                    "description": data["description"][:200],
+                }
+                _emit(progress_cb, "republish_item", index=i, total=total, state="work", message="Dati letti", **meta_info)
+
                 # Sold items lose their price in JSON-LD; reserved ones have no "Cancella": never recreate them
                 if not data["price"] or not await page.get_by_role("button", name="Cancella", exact=True).count():
-                    print(f"  ⏭ Venduto/riservato, salto.")
-                    results.append({"id": item_id, "title": data["title"], "status": "skip: venduto/riservato"})
+                    print("  ⏭ Venduto/riservato, salto.")
+                    res = {**meta_info, "skippable": True, "status": "skip: venduto/riservato"}
+                    results.append(res)
+                    _emit(progress_cb, "republish_item", index=i, total=total, state="skip", message="Venduto o riservato: saltato", **meta_info)
                     continue
                 if dry_run:
                     print(f"    categoria: {data['catalog_name']} (id {data['catalog_id']}) | brand: {data['brand'] or '—'} | "
                           f"condizioni: {data['condition']} | taglia: {data['size'] or '—'} | colori: {', '.join(data['colors']) or '—'} | "
                           f"foto: {len(data['photo_paths'])}")
                     print(f"    descrizione: {data['description'][:120]!r}...")
-
-                if dry_run:
-                    results.append({
-                        "id": item_id,
-                        "title": data["title"],
-                        "status": "scraped (dry-run)",
-                    })
+                    res = {**meta_info, "skippable": False, "status": "scraped (dry-run)"}
+                    results.append(res)
+                    _emit(progress_cb, "republish_item", index=i, total=total, state="ok", message="Pronto per la ripubblicazione", **meta_info)
                     continue
 
                 if not data["photo_paths"]:
-                    print(f"  ⏭ Nessuna foto, salto.")
-                    results.append({"id": item_id, "status": "skip: no photos"})
+                    print("  ⏭ Nessuna foto, salto.")
+                    res = {**meta_info, "skippable": True, "status": "skip: no photos"}
+                    results.append(res)
+                    _emit(progress_cb, "republish_item", index=i, total=total, state="skip", message="Nessuna foto trovata: saltato", **meta_info)
                     continue
 
-                print(f"  📤 Creazione nuovo annuncio...")
+                print("  📤 Creazione nuovo annuncio...")
+                _emit(progress_cb, "republish_item", index=i, total=total, state="work", message="Creazione del nuovo annuncio", **meta_info)
                 new_url = await _recreate_listing(page, domain, data)
                 if not new_url:
                     raise RuntimeError(f"creazione non confermata (pagina: {page.url}), vecchio annuncio NON cancellato")
                 print(f"  ✓ Creato: {new_url}")
+                _emit(progress_cb, "republish_item", index=i, total=total, state="work", message="Nuovo annuncio online, cancello il vecchio", new_url=new_url, **meta_info)
 
-                print(f"  🗑 Cancellazione vecchio annuncio...")
+                print("  🗑 Cancellazione vecchio annuncio...")
                 try:
                     await _delete_listing(page, domain, item_id)
                 except Exception as e:
                     raise RuntimeError(f"nuovo creato ({new_url}) ma vecchio NON cancellato — duplicato da rimuovere a mano: {e}")
-                print(f"  ✓ Vecchio annuncio cancellato.")
-                results.append({
-                    "id": item_id,
-                    "title": data["title"],
-                    "new_url": new_url,
-                    "status": "ok",
-                })
+                print("  ✓ Vecchio annuncio cancellato.")
+                res = {**meta_info, "new_url": new_url, "status": "ok"}
+                results.append(res)
+                _emit(progress_cb, "republish_item", index=i, total=total, state="ok", message="Ripubblicato", new_url=new_url, **meta_info)
             except Exception as e:
                 print(f"  ✗ Errore: {e}")
                 results.append({"id": item_id, "status": f"error: {e}"})
+                _emit(progress_cb, "republish_item", index=i, total=total, id=item_id, state="err", message=str(e))
 
-            if i < total:
-                wait = random.uniform(5, 15)
-                print(f"  ⏳ Attendo {wait:.0f}s...")
-                await asyncio.sleep(wait)
+            if i < total and not (cancel_event and cancel_event.is_set()):
+                wait = int(round(random.uniform(5, 15)))
+                print(f"  ⏳ Attendo {wait}s...")
+                for remaining in range(wait, 0, -1):
+                    if cancel_event and cancel_event.is_set():
+                        break
+                    _emit(progress_cb, "delay", remaining=remaining, total=wait)
+                    await asyncio.sleep(1)
+                _emit(progress_cb, "delay", remaining=0, total=wait)
 
         await ctx.close()
     return results
 
 
-def republish(domain: str, headed: bool = False, dry_run: bool = False, limit: int | None = None, only: list[str] | None = None) -> list[dict]:
-    return asyncio.run(_republish_items(domain, headed, dry_run, limit, only))
+def republish(
+    domain: str,
+    headed: bool = False,
+    dry_run: bool = False,
+    limit: int | None = None,
+    only: list[str] | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
+    return asyncio.run(
+        _republish_items(
+            domain,
+            headed,
+            dry_run,
+            limit,
+            only,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+    )
 
 
 # --- Fetch existing listings for style matching ---
 
-async def _fetch_listings(domain: str, limit: int) -> list[dict]:
+async def _fetch_listings(
+    domain: str,
+    limit: int,
+    headed: bool | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
+    use_headed = default_headed() if headed is None else headed
     async with async_playwright() as pw:
-        ctx = await _get_context(pw, headed=False)
-        page = await ctx.new_page()
+        ctx = await _get_context(pw, headed=use_headed)
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
         if not await _is_logged_in(page, domain):
             await ctx.close()
             raise RuntimeError("Non sei loggato. Esegui prima: vinted login")
 
+        _emit(progress_cb, "log", message="Apertura del guardaroba Vinted...")
         # Navigate to own closet
         await page.click('[data-testid="header--profile-button"], a[href*="/member/"]')
         _delay(2, 3)
@@ -476,9 +590,12 @@ async def _fetch_listings(domain: str, limit: int) -> list[dict]:
             cards = page.locator('a[href*="/items/"]').filter(has=page.locator("img"))
             count = min(await cards.count(), limit)
 
+        _emit(progress_cb, "style_total", total=count)
         listings: list[dict] = []
 
         for i in range(count):
+            if cancel_event and cancel_event.is_set():
+                break
             card = cards.nth(i)
             try:
                 title = await card.locator('[data-testid*="title"], .ItemBox_title, h3, [class*="Title"]').first.text_content(timeout=2000)
@@ -520,14 +637,16 @@ async def _fetch_listings(domain: str, limit: int) -> list[dict]:
                 except Exception:
                     pass
 
-                listings.append({
+                entry = {
                     "title": (title or "").strip(),
                     "description": desc.strip(),
                     "price": (price or "").strip(),
                     "brand": brand.strip(),
                     "size": size.strip(),
                     "category": category.strip(),
-                })
+                }
+                listings.append(entry)
+                _emit(progress_cb, "style_item", index=i + 1, total=count, item=entry)
 
                 await page.go_back()
                 _delay(1, 3)
@@ -538,8 +657,22 @@ async def _fetch_listings(domain: str, limit: int) -> list[dict]:
         return listings
 
 
-def fetch_listings(domain: str, limit: int = 15) -> list[dict]:
-    return asyncio.run(_fetch_listings(domain, limit))
+def fetch_listings(
+    domain: str,
+    limit: int = 15,
+    headed: bool | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
+    return asyncio.run(
+        _fetch_listings(
+            domain,
+            limit,
+            headed=headed,
+            progress_cb=progress_cb,
+            cancel_event=cancel_event,
+        )
+    )
 
 
 # --- Create a new listing ---
@@ -566,10 +699,15 @@ async def _create_listing(
     price: float,
     photos: list[Path],
     draft: bool,
+    headed: bool | None = None,
+    screenshot_path: Path | None = None,
 ) -> str | None:
+    use_headed = default_headed() if headed is None else headed
+    compatible_photos = [ensure_jpeg_compatible(p) for p in photos]
+
     async with async_playwright() as pw:
-        ctx = await _get_context(pw, headed=False)
-        page = await ctx.new_page()
+        ctx = await _get_context(pw, headed=use_headed)
+        page = ctx.pages[0] if ctx.pages else await ctx.new_page()
 
         if not await _is_logged_in(page, domain):
             await ctx.close()
@@ -581,7 +719,7 @@ async def _create_listing(
 
         # --- Photos ---
         file_input = page.locator('input[type="file"]').first
-        await file_input.set_input_files([str(p) for p in photos])
+        await file_input.set_input_files([str(p) for p in compatible_photos])
         _delay(3, 5)
 
         # --- Title ---
@@ -668,10 +806,11 @@ async def _create_listing(
         # --- Submit ---
         # ponytail: Vinted has no official draft endpoint; "draft" = we stop before clicking submit
         if draft:
-            screenshot_path = Path.home() / ".vinted-publisher" / "last-draft-screenshot.png"
-            await page.screenshot(path=str(screenshot_path), full_page=True)
+            target_shot = screenshot_path or (Path.home() / ".vinted-publisher" / "last-draft-screenshot.png")
+            target_shot.parent.mkdir(parents=True, exist_ok=True)
+            await page.screenshot(path=str(target_shot), full_page=True)
             await ctx.close()
-            return f"DRAFT — screenshot salvato: {screenshot_path}"
+            return f"DRAFT — screenshot salvato: {target_shot}"
 
         submit_btn = page.locator('button[type="submit"]:has-text("Aggiungi"), button:has-text("Carica"), [data-testid*="submit"]').first
         await submit_btn.click()
@@ -695,7 +834,22 @@ def create_listing(
     price: float,
     photos: list[Path],
     draft: bool = True,
+    headed: bool | None = None,
+    screenshot_path: Path | None = None,
 ) -> str | None:
     return asyncio.run(_create_listing(
-        domain, title, description, category_path, brand, size, condition, color, price, photos, draft
+        domain,
+        title,
+        description,
+        category_path,
+        brand,
+        size,
+        condition,
+        color,
+        price,
+        photos,
+        draft,
+        headed=headed,
+        screenshot_path=screenshot_path,
     ))
+

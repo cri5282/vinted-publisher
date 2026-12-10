@@ -64,18 +64,33 @@ class StateStore:
     def __init__(self, path: Path):
         self.path = path
         self._data: dict = {"processed": {}, "style_cache": {"listings": [], "fetched_at": ""}}
+        self.reload()
+
+    def reload(self):
         if self.path.exists():
-            self._data = json.loads(self.path.read_text())
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    loaded.setdefault("processed", {})
+                    loaded.setdefault("style_cache", {"listings": [], "fetched_at": ""})
+                    self._data = loaded
+            except json.JSONDecodeError:
+                pass
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, indent=2, ensure_ascii=False))
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.path)
 
     def is_processed(self, folder: str) -> bool:
         return folder in self._data["processed"]
 
     def get_processed(self, folder: str) -> dict | None:
         return self._data["processed"].get(folder)
+
+    def all_processed(self) -> dict[str, dict]:
+        return dict(self._data["processed"])
 
     def mark(self, folder: str, status: Status, listing_data: ListingData | None = None, listing_id: str | None = None):
         self._data["processed"][folder] = {
@@ -86,8 +101,47 @@ class StateStore:
         }
         self.save()
 
+    def update(
+        self,
+        folder: str,
+        *,
+        status: Status | None = None,
+        listing_data: ListingData | None = None,
+        listing_id: str | None = None,
+    ) -> dict:
+        existing = self._data["processed"].get(folder) or {
+            "status": Status.PENDING.value,
+            "listing_data": None,
+            "listing_id": None,
+            "processed_at": "",
+        }
+        if status is not None:
+            existing["status"] = status.value
+        if listing_data is not None:
+            existing["listing_data"] = listing_data.to_dict()
+        if listing_id is not None:
+            existing["listing_id"] = listing_id
+        existing["processed_at"] = datetime.now().isoformat()
+        self._data["processed"][folder] = existing
+        self.save()
+        return existing
+
+    def remove(self, folder: str) -> bool:
+        if folder in self._data["processed"]:
+            del self._data["processed"][folder]
+            self.save()
+            return True
+        return False
+
     def get_style_cache(self) -> list[dict]:
-        return self._data["style_cache"]["listings"]
+        return self._data["style_cache"].get("listings", [])
+
+    def get_style_meta(self) -> dict:
+        sc = self._data.get("style_cache") or {}
+        return {
+            "listings": sc.get("listings", []),
+            "fetched_at": sc.get("fetched_at", ""),
+        }
 
     def set_style_cache(self, listings: list[dict]):
         self._data["style_cache"] = {"listings": listings, "fetched_at": datetime.now().isoformat()}

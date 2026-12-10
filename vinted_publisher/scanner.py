@@ -2,7 +2,7 @@ from __future__ import annotations
 from pathlib import Path
 from .models import ProductItem
 
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 
 
 def scan_directory(sync_dir: Path) -> list[ProductItem]:
