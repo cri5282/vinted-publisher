@@ -2,8 +2,10 @@ import { useMemo, useState } from "react";
 import {
   Camera,
   ExternalLink,
+  FolderSync,
   Image as ImageIcon,
   RefreshCw,
+  ScanBarcode,
   Search,
   Sparkles,
   Square,
@@ -69,16 +71,18 @@ export function ArmadioView({
     let total = 0;
     let done = 0;
     let current = "";
+    let lastMsg = "";
     for (const ev of events) {
       if (ev.type === "scan_total") total = Number(ev.payload.total || 0);
       if (ev.type === "scan_item") {
         const st = String(ev.payload.state || "");
         current = String(ev.payload.folder || "");
+        lastMsg = String(ev.payload.message || "");
         if (st === "ok" || st === "err") done += 1;
       }
     }
     const pct = total > 0 ? Math.round((done / total) * 100) : isScanning ? 12 : 0;
-    return { total, done, current, pct };
+    return { total, done, current, lastMsg, pct };
   }, [job, events, isScanning]);
 
   const counts = useMemo(() => {
@@ -96,11 +100,18 @@ export function ArmadioView({
       if (!q) return true;
       const title = (it.listing_data?.title || "").toLowerCase();
       const brand = (it.listing_data?.brand || "").toLowerCase();
-      return it.folder.toLowerCase().includes(q) || title.includes(q) || brand.includes(q);
+      const barcode = (it.detected_barcode || it.barcode_info?.barcode || "").toLowerCase();
+      return (
+        it.folder.toLowerCase().includes(q) ||
+        title.includes(q) ||
+        brand.includes(q) ||
+        barcode.includes(q)
+      );
     });
   }, [items, filter, search]);
 
   const newCount = counts["new"] || 0;
+  const watcher = overview?.watcher;
 
   return (
     <div className="space-y-6">
@@ -110,20 +121,34 @@ export function ArmadioView({
           <h1 className="font-display text-3xl font-extrabold leading-tight sm:text-4xl">
             Armadio
           </h1>
-          <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
-            <span className="tabular-nums font-bold" style={{ color: "var(--ink)" }}>
-              {items.length}
-            </span>{" "}
-            {items.length === 1 ? "capo" : "capi"} tracciati
+          <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
+            <span>
+              <span className="tabular-nums font-bold" style={{ color: "var(--ink)" }}>
+                {items.length}
+              </span>{" "}
+              {items.length === 1 ? "prodotto" : "prodotti"}
+            </span>
             {overview?.counts.approved ? (
-              <>
-                {" · "}
+              <span>
+                ·{" "}
                 <span className="tabular-nums font-bold" style={{ color: "var(--thread)" }}>
                   {overview.counts.approved}
                 </span>{" "}
                 pronti da pubblicare
-              </>
+              </span>
             ) : null}
+            {watcher?.enabled && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-bold"
+                style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                title={`Osserva automaticamente ${watcher.sync_dir}`}
+              >
+                <FolderSync size={12} strokeWidth={1.75} />
+                {watcher.settling_folders.length > 0
+                  ? `Sincronizzo ${watcher.settling_folders.length} cartelle...`
+                  : "Auto-sync Syncthing"}
+              </span>
+            )}
           </p>
         </div>
 
@@ -158,7 +183,7 @@ export function ArmadioView({
         <section className="paper-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="text-sm font-bold">
-              Analisi Gemini in corso
+              Ricerca barcode &amp; Analisi Gemini in corso
               {scanProgress.total > 0 && (
                 <span className="ml-2 tabular-nums" style={{ color: "var(--muted)" }}>
                   {scanProgress.done} / {scanProgress.total}
@@ -173,7 +198,10 @@ export function ArmadioView({
           <SeamProgress
             percent={scanProgress.pct}
             active={true}
-            label={scanProgress.current ? `Analizzo ${scanProgress.current}...` : "Scansione cartella SYNC_DIR..."}
+            label={
+              scanProgress.lastMsg ||
+              (scanProgress.current ? `Analizzo ${scanProgress.current}...` : "Scansione cartella SYNC_DIR...")
+            }
           />
         </section>
       )}
@@ -303,8 +331,19 @@ export function ArmadioView({
                     <p className="mt-0.5 truncate text-xs" style={{ color: "var(--muted)" }}>
                       {ld
                         ? [ld.brand, ld.size].filter(Boolean).join(" · ") || item.folder
-                        : "Pronto per analisi AI"}
+                        : item.detected_barcode
+                          ? "Codice a barre pronto per ricerca"
+                          : "Pronto per analisi AI"}
                     </p>
+                    {item.detected_barcode && (
+                      <p
+                        className="mt-1 inline-flex items-center gap-1 font-mono text-[11px]"
+                        style={{ color: item.barcode_info?.found ? "var(--ok)" : "var(--muted)" }}
+                      >
+                        <ScanBarcode size={12} strokeWidth={1.75} />
+                        {item.detected_barcode}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">

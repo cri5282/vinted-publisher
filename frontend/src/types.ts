@@ -26,6 +26,28 @@ export interface ListingData {
   gender: string;
   price: number;
   photo_order: number[];
+  product_type?: string;
+}
+
+export interface BarcodeSource {
+  title: string;
+  url: string;
+}
+
+export interface BarcodeInfo {
+  barcode: string;
+  kind: string;
+  found: boolean;
+  product_name: string;
+  brand: string;
+  model: string;
+  category_hint: string;
+  retail_price_eur: number | null;
+  specs: string[];
+  summary: string;
+  sources: BarcodeSource[];
+  providers_hit: string[];
+  searched_at: string;
 }
 
 export interface InventoryItem {
@@ -34,10 +56,41 @@ export interface InventoryItem {
   listing_data: ListingData | null;
   listing_id: string | null;
   processed_at: string;
+  barcode_info?: BarcodeInfo | null;
+  detected_barcode?: string | null;
   photo_count: number;
   photos: PhotoItem[];
   draft_screenshot_url: string | null;
   has_files: boolean;
+}
+
+export interface ProductTypeTemplate {
+  id: string;
+  label: string;
+  keywords: string;
+  pattern: string;
+}
+
+export interface TemplatesConfig {
+  tone: "diretto" | "dettagliato" | "cordiale";
+  use_emoji: boolean;
+  footer: string;
+  base_pattern: string;
+  condition_rules: Record<string, string>;
+  product_types: ProductTypeTemplate[];
+}
+
+export interface WatcherStatus {
+  enabled: boolean;
+  sync_dir: string;
+  sync_dir_exists: boolean;
+  gemini_configured: boolean;
+  poll_interval: number;
+  settle_seconds: number;
+  settling_folders: string[];
+  last_check_at: string | null;
+  last_triggered: { folders: string; at: string } | null;
+  last_error: string | null;
 }
 
 export interface HealthResponse {
@@ -141,6 +194,7 @@ export interface OverviewResponse {
     count: number;
     fetched_at: string;
   };
+  watcher?: WatcherStatus;
   job: JobRecord | null;
   last_session: SessionInfo | null;
   remote_login: RemoteLoginStatus;

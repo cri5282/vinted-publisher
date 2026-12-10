@@ -4,6 +4,9 @@ from pathlib import Path
 from enum import Enum
 import json
 from datetime import datetime
+from typing import Any
+
+from .templates import merge_templates
 
 
 class Status(str, Enum):
@@ -34,6 +37,7 @@ class ListingData:
     gender: str = ""
     price: float = 0.0
     photo_order: list[int] = field(default_factory=list)
+    product_type: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -59,11 +63,15 @@ class ProcessedItem:
 
 
 class StateStore:
-    """JSON file tracking processed items and cached style examples."""
+    """JSON file tracking processed items, barcode research reports, templates, and cached style examples."""
 
     def __init__(self, path: Path):
         self.path = path
-        self._data: dict = {"processed": {}, "style_cache": {"listings": [], "fetched_at": ""}}
+        self._data: dict = {
+            "processed": {},
+            "style_cache": {"listings": [], "fetched_at": ""},
+            "templates": merge_templates(None),
+        }
         self.reload()
 
     def reload(self):
@@ -73,6 +81,7 @@ class StateStore:
                 if isinstance(loaded, dict):
                     loaded.setdefault("processed", {})
                     loaded.setdefault("style_cache", {"listings": [], "fetched_at": ""})
+                    loaded["templates"] = merge_templates(loaded.get("templates"))
                     self._data = loaded
             except json.JSONDecodeError:
                 pass
@@ -92,13 +101,25 @@ class StateStore:
     def all_processed(self) -> dict[str, dict]:
         return dict(self._data["processed"])
 
-    def mark(self, folder: str, status: Status, listing_data: ListingData | None = None, listing_id: str | None = None):
-        self._data["processed"][folder] = {
+    def mark(
+        self,
+        folder: str,
+        status: Status,
+        listing_data: ListingData | None = None,
+        listing_id: str | None = None,
+        barcode_info: dict[str, Any] | None = None,
+    ):
+        prev = self._data["processed"].get(folder) or {}
+        record = {
             "status": status.value,
             "listing_data": listing_data.to_dict() if listing_data else None,
             "listing_id": listing_id,
             "processed_at": datetime.now().isoformat(),
         }
+        effective_barcode = barcode_info if barcode_info is not None else prev.get("barcode_info")
+        if effective_barcode is not None:
+            record["barcode_info"] = effective_barcode
+        self._data["processed"][folder] = record
         self.save()
 
     def update(
@@ -108,6 +129,7 @@ class StateStore:
         status: Status | None = None,
         listing_data: ListingData | None = None,
         listing_id: str | None = None,
+        barcode_info: dict[str, Any] | None = None,
     ) -> dict:
         existing = self._data["processed"].get(folder) or {
             "status": Status.PENDING.value,
@@ -121,6 +143,8 @@ class StateStore:
             existing["listing_data"] = listing_data.to_dict()
         if listing_id is not None:
             existing["listing_id"] = listing_id
+        if barcode_info is not None:
+            existing["barcode_info"] = barcode_info
         existing["processed_at"] = datetime.now().isoformat()
         self._data["processed"][folder] = existing
         self.save()
@@ -146,6 +170,15 @@ class StateStore:
     def set_style_cache(self, listings: list[dict]):
         self._data["style_cache"] = {"listings": listings, "fetched_at": datetime.now().isoformat()}
         self.save()
+
+    def get_templates(self) -> dict[str, Any]:
+        return merge_templates(self._data.get("templates"))
+
+    def set_templates(self, templates: dict[str, Any]) -> dict[str, Any]:
+        merged = merge_templates(templates)
+        self._data["templates"] = merged
+        self.save()
+        return merged
 
     def pending_items(self) -> dict[str, dict]:
         return {k: v for k, v in self._data["processed"].items() if v["status"] in (Status.ANALYZED.value, Status.APPROVED.value)}

@@ -9,6 +9,8 @@ import {
   Loader2,
   RotateCcw,
   Save,
+  ScanBarcode,
+  Search,
   SkipForward,
   Sparkles,
   Star,
@@ -16,8 +18,14 @@ import {
   X,
 } from "lucide-react";
 import { api, ApiError, resolveMediaUrl } from "../api";
-import type { InventoryItem, ListingData, ServerConfig } from "../types";
-import { isHttpUrl, orderedItemPhotos, VINTED_CONDITIONS, VINTED_GENDERS } from "../utils";
+import type { InventoryItem, ListingData, ServerConfig, TemplatesConfig } from "../types";
+import {
+  formatEuro,
+  isHttpUrl,
+  orderedItemPhotos,
+  VINTED_CONDITIONS,
+  VINTED_GENDERS,
+} from "../utils";
 import { StatusBadge } from "./StatusBadge";
 
 interface ItemEditorDrawerProps {
@@ -25,9 +33,11 @@ interface ItemEditorDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   config: ServerConfig;
+  templates: TemplatesConfig | null;
   busy: boolean;
   onUpdated: (item: InventoryItem) => void;
-  onAnalyzeSingle: (folder: string) => void;
+  onAnalyzeSingle: (folder: string, productType?: string | null) => void;
+  onResearchBarcode: (folder: string, barcode: string, productType?: string | null) => void;
   onNotify: (msg: string, tone?: "ok" | "err") => void;
 }
 
@@ -43,6 +53,7 @@ const EMPTY_LISTING: ListingData = {
   gender: "",
   price: 0,
   photo_order: [],
+  product_type: "",
 };
 
 export function ItemEditorDrawer({
@@ -50,14 +61,17 @@ export function ItemEditorDrawer({
   open,
   onOpenChange,
   config,
+  templates,
   busy,
   onUpdated,
   onAnalyzeSingle,
+  onResearchBarcode,
   onNotify,
 }: ItemEditorDrawerProps) {
   const [form, setForm] = useState<ListingData>(EMPTY_LISTING);
   const [categoryText, setCategoryText] = useState("");
   const [priceText, setPriceText] = useState("");
+  const [barcodeInput, setBarcodeInput] = useState("");
   const [order, setOrder] = useState<number[]>([]);
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
@@ -72,6 +86,7 @@ export function ItemEditorDrawer({
     setForm(ld);
     setCategoryText((ld.category_path || []).join(" > "));
     setPriceText(ld.price ? String(ld.price) : "");
+    setBarcodeInput(item.barcode_info?.barcode || item.detected_barcode || "");
     const ordered = orderedItemPhotos(item);
     setOrder(ordered.map((p) => p.index));
     setError(null);
@@ -382,6 +397,106 @@ export function ItemEditorDrawer({
               )}
             </section>
 
+            {/* Barcode Deep Research Dossier */}
+            <section className="paper-card p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ScanBarcode size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  <h3 className="font-display text-sm font-bold">Codice a barre &amp; Ricerca prodotto</h3>
+                </div>
+                {item.barcode_info?.found && (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 text-[11px] font-bold"
+                    style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                  >
+                    {item.barcode_info.kind} verificato
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="field-input flex-1 py-2 font-mono text-sm"
+                  placeholder="EAN-13 / ISBN / UPC (es. 8001234567890)"
+                  value={barcodeInput}
+                  onChange={(e) => setBarcodeInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm shrink-0"
+                  disabled={busy || !barcodeInput.trim()}
+                  onClick={() => {
+                    onResearchBarcode(item.folder, barcodeInput.trim(), form.product_type || null);
+                    onOpenChange(false);
+                  }}
+                >
+                  <Search size={14} strokeWidth={1.75} />
+                  Cerca e rigenera
+                </button>
+              </div>
+
+              {item.barcode_info?.found ? (
+                <div
+                  className="rounded-lg border p-3.5 space-y-2 text-sm"
+                  style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="font-display font-bold">
+                      {item.barcode_info.product_name || item.barcode_info.barcode}
+                    </div>
+                    {item.barcode_info.retail_price_eur !== null &&
+                      item.barcode_info.retail_price_eur > 0 && (
+                        <span
+                          className="tabular-nums rounded-full px-2.5 py-0.5 text-xs font-bold"
+                          style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+                        >
+                          Listino nuovo: {formatEuro(item.barcode_info.retail_price_eur)}
+                        </span>
+                      )}
+                  </div>
+                  {(item.barcode_info.brand || item.barcode_info.model) && (
+                    <p className="text-xs" style={{ color: "var(--muted)" }}>
+                      {[item.barcode_info.brand, item.barcode_info.model, item.barcode_info.category_hint]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
+                  {item.barcode_info.specs.length > 0 && (
+                    <ul className="list-disc space-y-0.5 pl-4 text-xs" style={{ color: "var(--ink)" }}>
+                      {item.barcode_info.specs.slice(0, 6).map((sp, i) => (
+                        <li key={i}>{sp}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {item.barcode_info.sources.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                      {item.barcode_info.sources.slice(0, 4).map((s, i) => (
+                        <a
+                          key={i}
+                          href={s.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-bold underline"
+                          style={{ color: "var(--thread)" }}
+                        >
+                          {s.title}
+                          <ExternalLink size={11} strokeWidth={1.75} />
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs" style={{ color: "var(--muted)" }}>
+                  {item.barcode_info
+                    ? `Nessun riscontro certo per ${item.barcode_info.barcode}: inserzione basata sulle foto.`
+                    : "Se la cartella Syncthing si chiama col codice a barre (EAN/ISBN), la ricerca parte in automatico."}
+                </p>
+              )}
+            </section>
+
             {/* Draft Screenshot Preview if present */}
             {item.draft_screenshot_url && (
               <section className="paper-card p-4">
@@ -491,9 +606,29 @@ export function ItemEditorDrawer({
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
+                {templates && templates.product_types.length > 0 && (
+                  <div className="sm:col-span-2">
+                    <label className="field-label" htmlFor="ed-ptype">
+                      Pattern tipo di prodotto (per rigenerazione AI)
+                    </label>
+                    <select
+                      id="ed-ptype"
+                      className="field-input"
+                      value={form.product_type || ""}
+                      onChange={(e) => setForm((f) => ({ ...f, product_type: e.target.value }))}
+                    >
+                      <option value="">Automatico (rilevato da AI)</option>
+                      {templates.product_types.map((pt) => (
+                        <option key={pt.id} value={pt.id}>
+                          {pt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div>
                   <label className="field-label" htmlFor="ed-brand">
-                    Brand
+                    Brand / Editore
                   </label>
                   <input
                     id="ed-brand"
@@ -501,12 +636,12 @@ export function ItemEditorDrawer({
                     className="field-input"
                     value={form.brand}
                     onChange={(e) => setForm((f) => ({ ...f, brand: e.target.value }))}
-                    placeholder="es. Nike, Zara, Carhartt"
+                    placeholder="es. Nike, Zara, Mondadori, Sony"
                   />
                 </div>
                 <div>
                   <label className="field-label" htmlFor="ed-size">
-                    Taglia
+                    Taglia / Formato
                   </label>
                   <input
                     id="ed-size"
@@ -514,7 +649,7 @@ export function ItemEditorDrawer({
                     className="field-input"
                     value={form.size}
                     onChange={(e) => setForm((f) => ({ ...f, size: e.target.value }))}
-                    placeholder="es. M, 42, EU 38"
+                    placeholder="es. M, 42, EU 38, 100ml"
                   />
                 </div>
                 <div>
@@ -545,7 +680,7 @@ export function ItemEditorDrawer({
                     value={form.gender}
                     onChange={(e) => setForm((f) => ({ ...f, gender: e.target.value }))}
                   >
-                    <option value="">— Seleziona —</option>
+                    <option value="">— Non applicabile / Seleziona —</option>
                     {VINTED_GENDERS.map((g) => (
                       <option key={g} value={g}>
                         {g}
@@ -600,7 +735,7 @@ export function ItemEditorDrawer({
                 className="btn btn-subtle btn-sm"
                 disabled={saving || busy}
                 onClick={() => {
-                  onAnalyzeSingle(item.folder);
+                  onAnalyzeSingle(item.folder, form.product_type || null);
                   onOpenChange(false);
                 }}
               >

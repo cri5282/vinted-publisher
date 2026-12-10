@@ -30,6 +30,7 @@ import type {
   ServerConfig,
   SessionInfo,
   StyleResponse,
+  TemplatesConfig,
   ThemeMode,
 } from "./types";
 import { ArmadioView } from "./views/ArmadioView";
@@ -44,7 +45,7 @@ const NAV_ITEMS: { id: NavSection; label: string; Icon: typeof Shirt }[] = [
   { id: "armadio", label: "Armadio", Icon: Shirt },
   { id: "pubblica", label: "Pubblica", Icon: Send },
   { id: "ripubblica", label: "Ripubblica", Icon: RotateCw },
-  { id: "stile", label: "Stile", Icon: Palette },
+  { id: "stile", label: "Pattern", Icon: Palette },
   { id: "server", label: "Server", Icon: Server },
 ];
 
@@ -65,6 +66,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [styleData, setStyleData] = useState<StyleResponse | null>(null);
+  const [templates, setTemplates] = useState<TemplatesConfig | null>(null);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [remoteLogin, setRemoteLogin] = useState<RemoteLoginStatus | null>(null);
 
@@ -111,14 +113,16 @@ export function App() {
     }
     setLoading(true);
     try {
-      const [ov, itRes, stRes] = await Promise.all([
+      const [ov, itRes, stRes, tplRes] = await Promise.all([
         api.overview(config),
         api.listItems(config),
         api.getStyle(config),
+        api.getTemplates(config),
       ]);
       setOverview(ov);
       setItems(itRes.items);
       setStyleData(stRes);
+      setTemplates(tplRes.templates);
       setSession(ov.last_session);
       setRemoteLogin(ov.remote_login);
       setConnError(null);
@@ -200,12 +204,55 @@ export function App() {
     };
   }, [config, notify, refreshAll]);
 
-  async function handleStartScan(folders?: string[]) {
+  async function handleStartScan(folders?: string[], productType?: string | null) {
     try {
-      await api.startScan(config, folders);
-      notify(folders?.length ? "Analisi AI avviata sul capo." : "Scansione e analisi AI avviate.");
+      await api.startScan(config, folders, { product_type: productType ?? null });
+      notify(folders?.length ? "Ricerca barcode e analisi AI avviate." : "Scansione e analisi AI avviate.");
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "Impossibile avviare la scansione.", "err");
+    }
+  }
+
+  async function handleResearchBarcode(folder: string, barcode: string, productType?: string | null) {
+    try {
+      await api.researchBarcode(config, folder, {
+        barcode,
+        reanalyze: true,
+        product_type: productType ?? null,
+      });
+      notify(`Ricerca approfondita codice a barre ${barcode} avviata.`);
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Errore avvio ricerca codice a barre.", "err");
+    }
+  }
+
+  async function handleSaveTemplates(tpl: TemplatesConfig) {
+    try {
+      const res = await api.saveTemplates(config, tpl);
+      setTemplates(res.templates);
+      notify("Pattern e regole salvati.");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile salvare i pattern.", "err");
+    }
+  }
+
+  async function handleResetTemplates() {
+    try {
+      const res = await api.resetTemplates(config);
+      setTemplates(res.templates);
+      notify("Pattern predefiniti ripristinati.");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile ripristinare i pattern.", "err");
+    }
+  }
+
+  async function handleToggleWatcher(enabled: boolean) {
+    try {
+      const res = await api.toggleWatcher(config, enabled);
+      setOverview((prev) => (prev ? { ...prev, watcher: res.watcher } : prev));
+      notify(enabled ? "Auto-scansione Syncthing attivata." : "Auto-scansione Syncthing messa in pausa.");
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile cambiare stato watcher.", "err");
     }
   }
 
@@ -454,10 +501,13 @@ export function App() {
           {section === "stile" && (
             <StileView
               styleData={styleData}
+              templates={templates}
               job={job}
               events={events}
               onStartFetchStyle={handleStartFetchStyle}
               onStopJob={handleStopJob}
+              onSaveTemplates={handleSaveTemplates}
+              onResetTemplates={handleResetTemplates}
             />
           )}
 
@@ -472,6 +522,7 @@ export function App() {
               onThemeChange={setTheme}
               onOpenConnection={() => setConnOpen(true)}
               onCheckSession={handleCheckSession}
+              onToggleWatcher={handleToggleWatcher}
               onSessionUpdated={(s, rl) => {
                 setSession(s);
                 setRemoteLogin(rl);
@@ -560,6 +611,7 @@ export function App() {
           if (!open) setEditingItem(null);
         }}
         config={config}
+        templates={templates}
         busy={job?.status === "running"}
         onUpdated={(updated) => {
           setItems((prev) => {
@@ -571,7 +623,8 @@ export function App() {
           setEditingItem(updated);
           refreshAll();
         }}
-        onAnalyzeSingle={(folder) => handleStartScan([folder])}
+        onAnalyzeSingle={(folder, ptype) => handleStartScan([folder], ptype)}
+        onResearchBarcode={handleResearchBarcode}
         onNotify={notify}
       />
     </div>

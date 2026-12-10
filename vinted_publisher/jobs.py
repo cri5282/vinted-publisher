@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import ai, browser
+from . import ai, barcode, browser
 from .media import draft_screenshot_path, ordered_photos, resolve_folder_photos
 from .models import ListingData, StateStore, Status
 from .scanner import scan_directory
@@ -167,8 +167,27 @@ class JobManager:
 
     # --- Job Starters ---
 
-    def start_scan(self, folders: list[str] | None = None) -> dict[str, Any]:
-        return self._launch("scan", {"folders": folders}, lambda: self._run_scan(folders))
+    def start_scan(
+        self,
+        folders: list[str] | None = None,
+        *,
+        barcode_overrides: dict[str, str] | None = None,
+        product_type: str | None = None,
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        return self._launch(
+            "scan",
+            {
+                "folders": folders,
+                "product_type": product_type,
+                "source": source,
+            },
+            lambda: self._run_scan(
+                folders,
+                barcode_overrides=barcode_overrides,
+                product_type=product_type,
+            ),
+        )
 
     def start_publish(self, folders: list[str], draft: bool = True) -> dict[str, Any]:
         return self._launch("publish", {"folders": folders, "draft": draft}, lambda: self._run_publish(folders, draft))
@@ -194,7 +213,13 @@ class JobManager:
 
     # --- Job Implementations ---
 
-    def _run_scan(self, folders: list[str] | None) -> dict[str, Any]:
+    def _run_scan(
+        self,
+        folders: list[str] | None,
+        *,
+        barcode_overrides: dict[str, str] | None = None,
+        product_type: str | None = None,
+    ) -> dict[str, Any]:
         sync_dir = self._sync_dir_fn()
         if not sync_dir.exists():
             raise RuntimeError(f"Cartella SYNC_DIR non trovata: {sync_dir}")
@@ -206,6 +231,8 @@ class JobManager:
         state = self._state_fn()
         state.reload()
         style = state.get_style_cache()
+        templates = state.get_templates()
+        overrides = barcode_overrides or {}
 
         if folders:
             targets = []
@@ -225,14 +252,67 @@ class JobManager:
 
         ok = 0
         errors = 0
+        model_name = ai.default_gemini_model()
+
         for idx, (folder, photos) in enumerate(targets, 1):
             if self._cancel_event.is_set():
                 break
-            self._emit("scan_item", index=idx, total=total, folder=folder, state="work", message=f"Analisi AI di {len(photos)} foto...")
+
+            state.reload()
+            prev_rec = state.get_processed(folder) or {}
+            prev_barcode = (prev_rec.get("barcode_info") or {}).get("barcode")
+            candidate_code = overrides.get(folder) or prev_barcode or folder
+            detected = barcode.extract_barcode(candidate_code)
+            barcode_info = prev_rec.get("barcode_info")
+
+            if detected:
+                code_str, code_kind = detected
+                self._emit(
+                    "scan_item",
+                    index=idx,
+                    total=total,
+                    folder=folder,
+                    state="work",
+                    stage="barcode",
+                    barcode=code_str,
+                    message=f"Ricerca approfondita {code_kind} {code_str}...",
+                )
+                try:
+                    barcode_info = barcode.research_barcode(
+                        code_str,
+                        api_key=api_key,
+                        model=model_name,
+                    )
+                except Exception:
+                    pass
+
+            found_label = (
+                f" ({barcode_info['product_name'][:40]})"
+                if barcode_info and barcode_info.get("found") and barcode_info.get("product_name")
+                else ""
+            )
+            self._emit(
+                "scan_item",
+                index=idx,
+                total=total,
+                folder=folder,
+                state="work",
+                stage="ai",
+                barcode=detected[0] if detected else None,
+                message=f"Generazione bozza AI da {len(photos)} foto{found_label}...",
+            )
             try:
-                listing = ai.analyze_and_generate(photos, style, api_key)
+                listing = ai.analyze_and_generate(
+                    photos,
+                    style,
+                    api_key,
+                    model=model_name,
+                    barcode_report=barcode_info,
+                    templates=templates,
+                    forced_product_type=product_type,
+                )
                 state.reload()
-                state.mark(folder, Status.ANALYZED, listing_data=listing)
+                state.mark(folder, Status.ANALYZED, listing_data=listing, barcode_info=barcode_info)
                 ok += 1
                 self._emit(
                     "scan_item",
@@ -242,13 +322,16 @@ class JobManager:
                     state="ok",
                     title=listing.title,
                     price=listing.price,
-                    message="Analisi completata",
+                    product_type=listing.product_type,
+                    barcode=barcode_info.get("barcode") if barcode_info else None,
+                    barcode_found=bool(barcode_info and barcode_info.get("found")),
+                    message="Bozza pronta per revisione",
                 )
             except Exception as e:
                 errors += 1
                 state.reload()
                 if not state.is_processed(folder):
-                    state.mark(folder, Status.PENDING)
+                    state.mark(folder, Status.PENDING, barcode_info=barcode_info)
                 self._emit("scan_item", index=idx, total=total, folder=folder, state="err", message=str(e))
 
         return {"total": total, "ok": ok, "errors": errors}

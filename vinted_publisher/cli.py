@@ -13,7 +13,8 @@ from rich.prompt import Prompt, Confirm
 
 from .models import StateStore, Status, ListingData
 from .scanner import scan_directory
-from .ai import analyze_and_generate
+from .ai import analyze_and_generate, default_gemini_model
+from . import barcode as barcode_mod
 from . import browser
 
 console = Console()
@@ -91,12 +92,28 @@ def scan():
         console.print("[yellow]Nessun riferimento di stile. Esegui 'fetch-style' per risultati migliori.[/yellow]")
 
     api_key = _api_key()
+    templates = state.get_templates()
+    model_name = default_gemini_model()
 
     for item in new_items:
         console.print(f"\n📸 Analizzo [bold]{item.folder}[/bold] ({len(item.photos)} foto)...")
         try:
-            listing = analyze_and_generate(item.photos, style, api_key)
-            state.mark(item.folder, Status.ANALYZED, listing_data=listing)
+            barcode_info = None
+            detected = barcode_mod.extract_barcode(item.folder)
+            if detected:
+                console.print(f"  🔎 Ricerca codice a barre {detected[1]} [cyan]{detected[0]}[/cyan]...")
+                barcode_info = barcode_mod.research_barcode(detected[0], api_key=api_key, model=model_name)
+                if barcode_info and barcode_info.get("found"):
+                    console.print(f"  [green]✓[/green] Trovato: {barcode_info.get('product_name', '?')}")
+            listing = analyze_and_generate(
+                item.photos,
+                style,
+                api_key,
+                model=model_name,
+                barcode_report=barcode_info,
+                templates=templates,
+            )
+            state.mark(item.folder, Status.ANALYZED, listing_data=listing, barcode_info=barcode_info)
             console.print(f"  [green]✓[/green] {listing.title} — €{listing.price:.2f}")
         except Exception as e:
             console.print(f"  [red]✗ Errore: {e}[/red]")

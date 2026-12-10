@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime
 import hmac
 import json
@@ -19,6 +20,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 import uvicorn
 
+from .barcode import extract_barcode
 from .jobs import JobBusyError, JobManager
 from .media import (
     HEIF_SUPPORTED,
@@ -34,6 +36,8 @@ from .media import (
 from .models import ListingData, StateStore, Status
 from .remote_login import RemoteLoginManager
 from .scanner import scan_directory
+from .templates import DEFAULT_TEMPLATES
+from .watcher import SyncWatcher
 
 load_dotenv()
 
@@ -71,6 +75,7 @@ class ListingPatch(BaseModel):
     gender: str | None = None
     price: float | None = None
     photo_order: list[int] | None = None
+    product_type: str | None = None
 
 
 class ItemPatchRequest(BaseModel):
@@ -80,6 +85,27 @@ class ItemPatchRequest(BaseModel):
 
 class ScanJobRequest(BaseModel):
     folders: list[str] | None = None
+    product_type: str | None = None
+    barcode_overrides: dict[str, str] | None = None
+
+
+class BarcodeActionRequest(BaseModel):
+    barcode: str
+    reanalyze: bool = True
+    product_type: str | None = None
+
+
+class TemplatesPayload(BaseModel):
+    tone: str = "diretto"
+    use_emoji: bool = False
+    footer: str = ""
+    base_pattern: str = ""
+    condition_rules: dict[str, str] = Field(default_factory=dict)
+    product_types: list[dict[str, str]] = Field(default_factory=list)
+
+
+class WatcherToggleRequest(BaseModel):
+    enabled: bool
 
 
 class PublishJobRequest(BaseModel):
@@ -111,6 +137,7 @@ def create_app(
     api_token: str | None = None,
     allowed_origins: list[str] | None = None,
     dist_dir: Path | None = None,
+    start_watcher: bool = True,
 ) -> FastAPI:
     load_dotenv()
 
@@ -155,8 +182,25 @@ def create_app(
         style_limit_fn=get_style_limit,
     )
     remote_login = RemoteLoginManager(jobs.browser_lock)
+    watcher = SyncWatcher(
+        sync_dir_fn=get_sync_dir,
+        state_fn=get_state,
+        api_key_fn=get_api_key,
+        jobs=jobs,
+    )
 
-    app = FastAPI(title="Vinted Publisher API", version="0.2.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_watcher:
+            watcher.start()
+        try:
+            yield
+        finally:
+            watcher.stop()
+
+    app = FastAPI(title="Vinted Publisher API", version="0.3.0", lifespan=lifespan)
+    app.state.watcher = watcher
+    app.state.jobs = jobs
 
     import inspect
 
@@ -241,11 +285,16 @@ def create_app(
             listing_data = rec.get("listing_data")
             listing_id = rec.get("listing_id")
             processed_at = rec.get("processed_at", "")
+            barcode_info = rec.get("barcode_info")
         else:
             status = "new"
             listing_data = None
             listing_id = None
             processed_at = ""
+            barcode_info = None
+
+        detected = extract_barcode((barcode_info or {}).get("barcode") or folder)
+        detected_barcode = detected[0] if detected else None
 
         return {
             "folder": folder,
@@ -253,6 +302,8 @@ def create_app(
             "listing_data": listing_data,
             "listing_id": listing_id,
             "processed_at": processed_at,
+            "barcode_info": barcode_info,
+            "detected_barcode": detected_barcode,
             "photo_count": len(photo_items),
             "photos": photo_items,
             "draft_screenshot_url": shot_url,
@@ -280,7 +331,7 @@ def create_app(
     def health():
         return {
             "ok": True,
-            "version": "0.2.0",
+            "version": "0.3.0",
             "auth_required": bool(get_web_token()),
             "domain": get_domain(),
             "display": os.getenv("DISPLAY") or None,
@@ -326,6 +377,7 @@ def create_app(
                 "count": len(style_meta["listings"]),
                 "fetched_at": style_meta["fetched_at"],
             },
+            "watcher": watcher.status(),
             "job": snap["job"],
             "last_session": snap["last_session"],
             "remote_login": remote_login.status(),
@@ -544,7 +596,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Screenshot bozza non disponibile.")
         return FileResponse(shot, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
-    # --- Style Cache ---
+    # --- Style Cache & Listing Patterns ---
 
     @app.get("/api/style", dependencies=[Depends(require_auth)])
     def get_style():
@@ -554,6 +606,60 @@ def create_app(
             "fetched_at": meta["fetched_at"],
             "sample_size": get_style_limit(),
         }
+
+    @app.get("/api/templates", dependencies=[Depends(require_auth)])
+    def get_templates():
+        return {"templates": get_state().get_templates()}
+
+    @app.put("/api/templates", dependencies=[Depends(require_auth)])
+    def save_templates(body: TemplatesPayload):
+        saved = get_state().set_templates(body.model_dump())
+        return {"templates": saved}
+
+    @app.post("/api/templates/reset", dependencies=[Depends(require_auth)])
+    def reset_templates():
+        saved = get_state().set_templates(DEFAULT_TEMPLATES)
+        return {"templates": saved}
+
+    # --- Syncthing Auto-Watcher ---
+
+    @app.get("/api/watcher/status", dependencies=[Depends(require_auth)])
+    def watcher_status():
+        return {"watcher": watcher.status()}
+
+    @app.post("/api/watcher/toggle", dependencies=[Depends(require_auth)])
+    def watcher_toggle(body: WatcherToggleRequest):
+        return {"watcher": watcher.set_enabled(body.enabled)}
+
+    # --- Barcode Research Action ---
+
+    @app.post("/api/items/{folder}/barcode", dependencies=[Depends(require_auth)])
+    def item_barcode_research(folder: str, body: BarcodeActionRequest):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        detected = extract_barcode(body.barcode)
+        if not detected:
+            raise HTTPException(status_code=400, detail="Codice a barre non valido (attesi 8-14 cifre o ISBN).")
+        code_str, code_kind = detected
+        if body.reanalyze:
+            try:
+                job = jobs.start_scan(
+                    [folder],
+                    barcode_overrides={folder: code_str},
+                    product_type=body.product_type,
+                )
+                return {"barcode": code_str, "kind": code_kind, "job": job}
+            except JobBusyError as e:
+                raise HTTPException(status_code=409, detail=str(e))
+        # Save barcode reference without regenerating yet
+        state = get_state()
+        existing = state.get_processed(folder) or {}
+        info = dict(existing.get("barcode_info") or {})
+        info.update({"barcode": code_str, "kind": code_kind})
+        updated = state.update(folder, barcode_info=info)
+        return {"barcode": code_str, "kind": code_kind, "item": _serialize_item(folder, updated, get_sync_dir())}
 
     # --- Jobs & SSE ---
 
@@ -599,7 +705,11 @@ def create_app(
     @app.post("/api/jobs/scan", dependencies=[Depends(require_auth)])
     def run_scan_job(body: ScanJobRequest):
         try:
-            job = jobs.start_scan(body.folders)
+            job = jobs.start_scan(
+                body.folders,
+                barcode_overrides=body.barcode_overrides,
+                product_type=body.product_type,
+            )
             return {"job": job}
         except JobBusyError as e:
             raise HTTPException(status_code=409, detail=str(e))

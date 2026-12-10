@@ -10,6 +10,8 @@ import type {
   ServerConfig,
   SessionInfo,
   StyleResponse,
+  TemplatesConfig,
+  WatcherStatus,
 } from "./types";
 
 const STORAGE_KEY = "vinted_publisher_server_v1";
@@ -193,11 +195,48 @@ export const api = {
       { method: "DELETE" },
     ),
   getStyle: (cfg: ServerConfig) => request<StyleResponse>(cfg, "/api/style"),
+  getTemplates: (cfg: ServerConfig) =>
+    request<{ templates: TemplatesConfig }>(cfg, "/api/templates"),
+  saveTemplates: (cfg: ServerConfig, templates: TemplatesConfig) =>
+    request<{ templates: TemplatesConfig }>(cfg, "/api/templates", {
+      method: "PUT",
+      body: JSON.stringify(templates),
+    }),
+  resetTemplates: (cfg: ServerConfig) =>
+    request<{ templates: TemplatesConfig }>(cfg, "/api/templates/reset", { method: "POST" }),
+  watcherStatus: (cfg: ServerConfig) =>
+    request<{ watcher: WatcherStatus }>(cfg, "/api/watcher/status"),
+  toggleWatcher: (cfg: ServerConfig, enabled: boolean) =>
+    request<{ watcher: WatcherStatus }>(cfg, "/api/watcher/toggle", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  researchBarcode: (
+    cfg: ServerConfig,
+    folder: string,
+    payload: { barcode: string; reanalyze?: boolean; product_type?: string | null },
+  ) =>
+    request<{ barcode: string; kind: string; job?: JobRecord; item?: InventoryItem }>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/barcode`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
   getCurrentJob: (cfg: ServerConfig) => request<JobSnapshot>(cfg, "/api/jobs/current"),
-  startScan: (cfg: ServerConfig, folders?: string[]) =>
+  startScan: (
+    cfg: ServerConfig,
+    folders?: string[],
+    opts?: { product_type?: string | null; barcode_overrides?: Record<string, string> | null },
+  ) =>
     request<{ job: JobRecord }>(cfg, "/api/jobs/scan", {
       method: "POST",
-      body: JSON.stringify({ folders: folders ?? null }),
+      body: JSON.stringify({
+        folders: folders ?? null,
+        product_type: opts?.product_type ?? null,
+        barcode_overrides: opts?.barcode_overrides ?? null,
+      }),
     }),
   startPublish: (cfg: ServerConfig, folders: string[], draft: boolean) =>
     request<{ job: JobRecord }>(cfg, "/api/jobs/publish", {

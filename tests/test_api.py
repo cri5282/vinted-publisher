@@ -144,3 +144,82 @@ def test_overview_counts_and_style(tmp_path: Path):
     assert data["counts"]["analyzed"] == 1
     assert data["counts"]["published"] == 1
     assert data["style"]["count"] == 1
+    assert "watcher" in data
+
+
+def test_barcode_extraction_and_templates_api(tmp_path: Path):
+    from vinted_publisher.barcode import extract_barcode
+    from vinted_publisher.templates import build_template_prompt_block
+
+    assert extract_barcode("8001234567890") == ("8001234567890", "EAN-13")
+    assert extract_barcode("978-88-04-66823-7") == ("9788804668237", "ISBN-13")
+    assert extract_barcode("012345678905") == ("012345678905", "UPC-A")
+    assert extract_barcode("giacca-carhartt-nera") is None
+
+    app = create_app(
+        sync_dir=tmp_path / "sync",
+        state_path=tmp_path / "state.json",
+        api_token="",
+        start_watcher=False,
+    )
+    client = TestClient(app)
+
+    r = client.get("/api/templates")
+    assert r.status_code == 200
+    tpl = r.json()["templates"]
+    assert tpl["tone"] == "diretto"
+    assert len(tpl["product_types"]) >= 5
+
+    tpl["tone"] = "dettagliato"
+    tpl["footer"] = "Consegna veloce in 24h."
+    put = client.put("/api/templates", json=tpl)
+    assert put.status_code == 200
+    assert put.json()["templates"]["tone"] == "dettagliato"
+    assert "Consegna veloce in 24h." in build_template_prompt_block(put.json()["templates"], forced_product_type="libri")
+
+    # Reset restores defaults
+    rst = client.post("/api/templates/reset")
+    assert rst.status_code == 200
+    assert rst.json()["templates"]["tone"] == "diretto"
+
+
+def test_sync_watcher_waits_for_syncthing_and_settle(tmp_path: Path):
+    from vinted_publisher.watcher import SyncWatcher
+
+    sync = tmp_path / "sync"
+    folder = sync / "8001234567890"
+    folder.mkdir(parents=True)
+    (folder / "01.jpg").write_bytes(_make_jpeg_bytes())
+    tmp_file = folder / ".syncthing.02.jpg.tmp"
+    tmp_file.write_bytes(b"partial")
+
+    triggered: list[list[str]] = []
+
+    class DummyJobs:
+        def is_running(self):
+            return False
+
+        def start_scan(self, folders, **_kw):
+            triggered.append(folders)
+            return {"id": 1}
+
+    watcher = SyncWatcher(
+        sync_dir_fn=lambda: sync,
+        state_fn=lambda: StateStore(tmp_path / "state.json"),
+        api_key_fn=lambda: "fake-key",
+        jobs=DummyJobs(),  # type: ignore[arg-type]
+        enabled=True,
+        poll_interval=1.0,
+        settle_seconds=0.0,
+    )
+
+    # While .syncthing.*.tmp exists, must NOT trigger
+    assert watcher.scan_once() == []
+    assert triggered == []
+
+    # Once Syncthing finishes removing temp file, first scan records signature, second triggers
+    tmp_file.unlink()
+    assert watcher.scan_once() == []
+    assert watcher.scan_once() == ["8001234567890"]
+    assert triggered == [["8001234567890"]]
+

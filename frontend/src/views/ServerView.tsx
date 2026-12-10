@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
+  FolderSync,
   Loader2,
   LogIn,
   Monitor,
@@ -34,6 +35,7 @@ interface ServerViewProps {
   onThemeChange: (t: ThemeMode) => void;
   onOpenConnection: () => void;
   onCheckSession: () => void;
+  onToggleWatcher: (enabled: boolean) => Promise<void>;
   onSessionUpdated: (s: SessionInfo | null, rl: RemoteLoginStatus) => void;
   onNotify: (msg: string, tone?: "ok" | "err") => void;
 }
@@ -48,10 +50,12 @@ export function ServerView({
   onThemeChange,
   onOpenConnection,
   onCheckSession,
+  onToggleWatcher,
   onSessionUpdated,
   onNotify,
 }: ServerViewProps) {
   const [loginBusy, setLoginBusy] = useState(false);
+  const [watcherBusy, setWatcherBusy] = useState(false);
 
   const checkingSession = job?.status === "running" && job.kind === "session-check";
   const anyRunning = job?.status === "running";
@@ -325,6 +329,55 @@ export function ServerView({
           </div>
         </section>
       </div>
+
+      {/* Syncthing Automatic Watcher Card */}
+      {overview?.watcher && (
+        <section className="paper-card p-5 space-y-3">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <FolderSync size={18} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                <h2 className="font-display text-lg font-bold">Auto-scansione Syncthing + Codice a barre</h2>
+              </div>
+              <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                Quando sincronizzi una nuova cartella <code>SYNC_DIR/&lt;codice-a-barre&gt;/</code> dal telefono, il server attende il completamento ({overview.watcher.settle_seconds}s), esegue la ricerca approfondita sul codice a barre e prepara la bozza in <strong>Da rivedere</strong> senza mai pubblicarla in automatico.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={watcherBusy}
+              className={`btn btn-sm shrink-0 ${overview.watcher.enabled ? "btn-primary" : "btn-ghost"}`}
+              onClick={async () => {
+                setWatcherBusy(true);
+                try {
+                  await onToggleWatcher(!overview.watcher!.enabled);
+                } finally {
+                  setWatcherBusy(false);
+                }
+              }}
+            >
+              {watcherBusy && <Loader2 size={13} className="animate-spin" />}
+              {overview.watcher.enabled ? "Attivo" : "In pausa"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-x-6 gap-y-2 border-t pt-3 text-xs" style={{ borderColor: "var(--line)", color: "var(--muted)" }}>
+            <span>
+              Cartella osservata: <code className="font-mono font-bold" style={{ color: "var(--ink)" }}>{overview.watcher.sync_dir}</code>
+            </span>
+            {overview.watcher.last_triggered && (
+              <span>
+                Ultima auto-analisi: <strong style={{ color: "var(--ink)" }}>{overview.watcher.last_triggered.folders}</strong> ({formatRelativeDate(overview.watcher.last_triggered.at)})
+              </span>
+            )}
+            {overview.watcher.settling_folders.length > 0 && (
+              <span style={{ color: "var(--thread)" }}>
+                In attesa di completamento sync: <strong>{overview.watcher.settling_folders.join(", ")}</strong>
+              </span>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

@@ -111,13 +111,13 @@ export function UploadDialog({ open, onOpenChange, config, onUploaded }: UploadD
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
             <div>
               <label className="field-label" htmlFor="upload-folder">
-                Nome cartella (opzionale)
+                Codice a barre o nome cartella (opzionale)
               </label>
               <input
                 id="upload-folder"
                 type="text"
                 className="field-input"
-                placeholder="es. giacca-carhartt-nera (vuoto = nome automatico)"
+                placeholder="es. 8001234567890 oppure giacca-carhartt-nera"
                 value={folder}
                 onChange={(e) => setFolder(e.target.value)}
               />
