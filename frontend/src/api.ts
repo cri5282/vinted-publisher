@@ -80,6 +80,35 @@ export function resolveMediaUrl(config: ServerConfig, path: string | null | unde
   return `${config.baseUrl}${path}`;
 }
 
+export async function downloadMediaFile(
+  config: ServerConfig,
+  mediaPath: string,
+  filename: string,
+): Promise<void> {
+  const url = resolveMediaUrl(config, mediaPath);
+  if (!url) throw new Error("URL immagine non valido.");
+
+  const hasSignedParam = /[?&]mt=/.test(url);
+  const headers = !hasSignedParam && config.token ? buildHeaders(config) : undefined;
+  const resp = await fetch(url, { headers, mode: "cors" });
+  if (!resp.ok) {
+    throw new Error(`Download fallito (HTTP ${resp.status}).`);
+  }
+  const blob = await resp.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename || "foto.jpg";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+  }
+}
+
 export function isHostedRemotely(): boolean {
   if (typeof window === "undefined") return false;
   return window.location.hostname !== "localhost" && window.location.hostname !== "127.0.0.1";

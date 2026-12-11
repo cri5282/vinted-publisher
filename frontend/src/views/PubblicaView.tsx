@@ -9,6 +9,7 @@ import {
   SquareCheck,
 } from "lucide-react";
 import { resolveMediaUrl } from "../api";
+import { PhotoLightbox, type LightboxPhoto } from "../components/PhotoLightbox";
 import { SeamProgress } from "../components/SeamProgress";
 import type {
   InventoryItem,
@@ -64,7 +65,7 @@ export function PubblicaView({
     overview?.config.default_mode === "publish" ? "publish" : "draft",
   );
   const [armed, setArmed] = useState(false);
-  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhoto | null>(null);
 
   useEffect(() => {
     setSelected(new Set(approvedItems.map((i) => i.folder)));
@@ -410,7 +411,11 @@ export function PubblicaView({
                       type="button"
                       className="btn btn-ghost btn-sm shrink-0"
                       onClick={() =>
-                        setLightboxUrl(resolveMediaUrl(config, item.draft_screenshot_url))
+                        setLightboxPhoto({
+                          url: item.draft_screenshot_url!,
+                          filename: `bozza-${item.folder}.png`,
+                          caption: item.listing_data?.title || item.folder,
+                        })
                       }
                     >
                       <Eye size={14} strokeWidth={1.75} />
@@ -424,20 +429,14 @@ export function PubblicaView({
         </div>
       </div>
 
-      {/* Simple Lightbox for Draft Screenshot */}
-      {lightboxUrl && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-          onClick={() => setLightboxUrl(null)}
-        >
-          <div
-            className="max-h-[90dvh] w-full max-w-3xl overflow-y-auto rounded-xl bg-white p-2"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <img src={lightboxUrl} alt="Screenshot bozza Vinted" className="w-full rounded-lg" />
-          </div>
-        </div>
-      )}
+      <PhotoLightbox
+        config={config}
+        photos={lightboxPhoto ? [lightboxPhoto] : []}
+        index={lightboxPhoto ? 0 : null}
+        onIndexChange={(idx) => {
+          if (idx === null) setLightboxPhoto(null);
+        }}
+      />
     </div>
   );
 }

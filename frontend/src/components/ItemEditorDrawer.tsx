@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Download,
   ExternalLink,
   ImagePlus,
   Loader2,
@@ -17,8 +18,9 @@ import {
   Star,
   Trash2,
   X,
+  ZoomIn,
 } from "lucide-react";
-import { api, ApiError, resolveMediaUrl } from "../api";
+import { api, ApiError, downloadMediaFile, resolveMediaUrl } from "../api";
 import type { InventoryItem, ListingData, ServerConfig, TemplatesConfig } from "../types";
 import {
   formatEuro,
@@ -27,6 +29,7 @@ import {
   VINTED_CONDITIONS,
   VINTED_GENDERS,
 } from "../utils";
+import { PhotoLightbox, type LightboxPhoto } from "./PhotoLightbox";
 import { StatusBadge } from "./StatusBadge";
 
 function lookupKindLabel(kind: string): string {
@@ -86,6 +89,8 @@ export function ItemEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [uploadingMore, setUploadingMore] = useState(false);
   const [showScreenshot, setShowScreenshot] = useState(false);
+  const [lightbox, setLightbox] = useState<{ photos: LightboxPhoto[]; index: number } | null>(null);
+  const [downloadingFile, setDownloadingFile] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const addPhotosRef = useRef<HTMLInputElement | null>(null);
 
@@ -106,7 +111,21 @@ export function ItemEditorDrawer({
     setOrder(ordered.map((p) => p.index));
     setError(null);
     setShowScreenshot(false);
+    setLightbox(null);
   }, [item]);
+
+  async function handleDownloadPhoto(url: string, filename: string) {
+    if (downloadingFile) return;
+    setDownloadingFile(filename);
+    try {
+      await downloadMediaFile(config, url, filename);
+      onNotify(`Download avviato: ${filename}`);
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : "Impossibile scaricare la foto.", "err");
+    } finally {
+      setDownloadingFile(null);
+    }
+  }
 
   if (!item) return null;
 
@@ -233,6 +252,7 @@ export function ItemEditorDrawer({
     .filter(Boolean);
 
   return (
+    <>
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45" />
@@ -293,7 +313,7 @@ export function ItemEditorDrawer({
                     Foto ({orderedPhotos.length})
                   </h3>
                   <p className="text-xs" style={{ color: "var(--muted)" }}>
-                    Trascina o usa le frecce per ordinare. La prima foto sarà la copertina su Vinted.
+                    Clicca su una foto per ingrandirla o scaricarla. Trascina o usa le frecce per ordinare.
                   </p>
                 </div>
                 <button
@@ -340,18 +360,39 @@ export function ItemEditorDrawer({
                         background: "var(--tag)",
                       }}
                     >
-                      <div className="aspect-[4/5] w-full overflow-hidden" style={{ background: "var(--surface)" }}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLightbox({
+                            photos: orderedPhotos.map((p) => ({
+                              url: p.url,
+                              thumb_url: p.thumb_url,
+                              filename: p.filename,
+                            })),
+                            index: pos,
+                          })
+                        }
+                        aria-label={`Apri anteprima ${photo.filename}`}
+                        className="relative block aspect-[4/5] w-full cursor-zoom-in overflow-hidden text-left"
+                        style={{ background: "var(--surface)" }}
+                      >
                         <img
                           src={resolveMediaUrl(config, photo.thumb_url)}
                           alt={photo.filename}
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                           loading="lazy"
                         />
-                      </div>
+                        <span
+                          className="pointer-events-none absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/60 text-white opacity-80 transition-opacity group-hover:opacity-100"
+                          aria-hidden="true"
+                        >
+                          <ZoomIn size={14} strokeWidth={1.9} />
+                        </span>
+                      </button>
 
                       {pos === 0 && (
                         <span
-                          className="absolute left-2 top-2 rounded-full px-2 py-0.5 text-[11px] font-bold"
+                          className="pointer-events-none absolute left-2 top-2 rounded-full px-2 py-0.5 text-[11px] font-bold"
                           style={{ background: "var(--thread)", color: "var(--paper)" }}
                         >
                           Copertina
@@ -396,15 +437,32 @@ export function ItemEditorDrawer({
                             </button>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleDeletePhoto(photo.filename)}
-                          aria-label="Elimina foto"
-                          className="rounded p-1"
-                          style={{ color: "var(--err)" }}
-                        >
-                          <Trash2 size={14} strokeWidth={1.75} />
-                        </button>
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={downloadingFile === photo.filename}
+                            onClick={() => handleDownloadPhoto(photo.url, photo.filename)}
+                            title="Scarica foto originale"
+                            aria-label={`Scarica ${photo.filename}`}
+                            className="rounded p-1 disabled:opacity-40"
+                            style={{ color: "var(--ink)" }}
+                          >
+                            {downloadingFile === photo.filename ? (
+                              <Loader2 size={14} className="animate-spin" />
+                            ) : (
+                              <Download size={14} strokeWidth={1.75} />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePhoto(photo.filename)}
+                            aria-label="Elimina foto"
+                            className="rounded p-1"
+                            style={{ color: "var(--err)" }}
+                          >
+                            <Trash2 size={14} strokeWidth={1.75} />
+                          </button>
+                        </div>
                       </div>
                     </div>
                   ))}
@@ -546,13 +604,29 @@ export function ItemEditorDrawer({
                   </button>
                 </div>
                 {showScreenshot && (
-                  <div className="mt-3 overflow-hidden rounded-lg border" style={{ borderColor: "var(--line)" }}>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLightbox({
+                        photos: [
+                          {
+                            url: item.draft_screenshot_url!,
+                            filename: `bozza-${item.folder}.png`,
+                            caption: `Screenshot bozza · ${item.folder}`,
+                          },
+                        ],
+                        index: 0,
+                      })
+                    }
+                    className="mt-3 block w-full cursor-zoom-in overflow-hidden rounded-lg border text-left"
+                    style={{ borderColor: "var(--line)" }}
+                  >
                     <img
                       src={resolveMediaUrl(config, item.draft_screenshot_url)}
                       alt={`Screenshot bozza ${item.folder}`}
                       className="w-full"
                     />
-                  </div>
+                  </button>
                 )}
               </section>
             )}
@@ -816,5 +890,15 @@ export function ItemEditorDrawer({
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
+    <PhotoLightbox
+      config={config}
+      photos={lightbox?.photos ?? []}
+      index={lightbox ? lightbox.index : null}
+      onIndexChange={(idx) =>
+        setLightbox((prev) => (idx === null || !prev ? null : { ...prev, index: idx }))
+      }
+      onNotify={onNotify}
+    />
+    </>
   );
 }

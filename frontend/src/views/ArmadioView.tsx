@@ -16,8 +16,10 @@ import {
   Square,
   Tag,
   X,
+  ZoomIn,
 } from "lucide-react";
 import { resolveMediaUrl } from "../api";
+import { PhotoLightbox } from "../components/PhotoLightbox";
 import { SeamProgress } from "../components/SeamProgress";
 import { StatusBadge } from "../components/StatusBadge";
 import type {
@@ -91,6 +93,7 @@ export function ArmadioView({
   const [inboxName, setInboxName] = useState("");
   const [selectedInbox, setSelectedInbox] = useState<string[]>([]);
   const [inboxBusy, setInboxBusy] = useState(false);
+  const [inboxLightboxIdx, setInboxLightboxIdx] = useState<number | null>(null);
 
   const isScanning = job?.status === "running" && job.kind === "scan";
   const anyRunning = job?.status === "running";
@@ -361,6 +364,18 @@ export function ArmadioView({
                     >
                       {isPicked ? <Check size={11} strokeWidth={2.5} /> : p.index + 1}
                     </span>
+                    <button
+                      type="button"
+                      aria-label={`Ingrandisci ${p.filename}`}
+                      title="Apri anteprima e download"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setInboxLightboxIdx(p.index);
+                      }}
+                      className="absolute bottom-1 right-1 flex h-6 w-6 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85"
+                    >
+                      <ZoomIn size={12} strokeWidth={2.1} />
+                    </button>
                     <button
                       type="button"
                       aria-label={`Rimuovi ${p.filename}`}
@@ -673,6 +688,17 @@ export function ArmadioView({
           })}
         </div>
       )}
+
+      <PhotoLightbox
+        config={config}
+        photos={(inbox?.photos ?? []).map((p) => ({
+          url: p.url,
+          thumb_url: p.thumb_url,
+          filename: p.filename,
+        }))}
+        index={inboxLightboxIdx}
+        onIndexChange={setInboxLightboxIdx}
+      />
     </div>
   );
 }
