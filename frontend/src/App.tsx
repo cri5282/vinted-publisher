@@ -226,6 +226,41 @@ export function App() {
     }
   }
 
+  async function handleProcessInbox() {
+    try {
+      const res = await api.processInbox(config, true);
+      if (res.syncing) {
+        notify("Syncthing sta ancora sincronizzando le foto. Riprova tra qualche secondo.");
+      } else if (res.created.length > 0) {
+        notify(`Raggruppati ${res.created.length} articoli dalle foto in arrivo.`);
+      } else {
+        notify("Nessun barcode/QR o scatto separatore trovato nelle foto in attesa.");
+      }
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Errore analisi foto in arrivo.", "err");
+    }
+  }
+
+  async function handleFlushInbox(name?: string) {
+    try {
+      const res = await api.flushInbox(config, { name: name?.trim() || null, auto_scan: true });
+      notify(`Creato articolo "${res.created.folder}" (${res.created.photo_count} foto).`);
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile raggruppare le foto.", "err");
+    }
+  }
+
+  async function handleDeleteInboxPhoto(filename: string) {
+    try {
+      await api.deleteInboxPhoto(config, filename);
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile eliminare la foto.", "err");
+    }
+  }
+
   async function handleSaveTemplates(tpl: TemplatesConfig) {
     try {
       const res = await api.saveTemplates(config, tpl);
@@ -471,6 +506,9 @@ export function App() {
               onSelectItem={(it) => setEditingItem(it)}
               onStartScan={handleStartScan}
               onStopJob={handleStopJob}
+              onProcessInbox={handleProcessInbox}
+              onFlushInbox={handleFlushInbox}
+              onDeleteInboxPhoto={handleDeleteInboxPhoto}
             />
           )}
 

@@ -427,4 +427,177 @@ def test_prune_deleted_folders_preserves_published_and_retries_pending(tmp_path:
     assert updated["status"] == "analyzed"
 
 
+def _make_patterned_jpeg(seed: int = 1, size=(400, 500)) -> bytes:
+    """Create a realistic high-contrast patterned image (never mistaken for covered lens)."""
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", size, color=(215, 200, 180))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([40, 60, size[0] - 40, size[1] - 60], fill=(35 + seed * 15, 55, 85), outline=(240, 220, 190), width=6)
+    for y in range(90, size[1] - 80, 28):
+        draw.line([(60, y), (size[0] - 60, y + 10)], fill=(230, 230, 230), width=3)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _make_ean13_jpeg(code: str = "6298042001534") -> bytes:
+    import zxingcpp
+
+    bc = zxingcpp.create_barcode(code, zxingcpp.BarcodeFormat.EAN13)
+    raw = Image.fromarray(bc.to_image(scale=4)).convert("RGB")
+    canvas = Image.new("RGB", (raw.width + 80, raw.height + 80), (255, 255, 255))
+    canvas.paste(raw, (40, 40))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def test_flat_inbox_barcode_dark_separator_and_low_token_pipeline(tmp_path: Path, monkeypatch):
+    import time
+    import vinted_publisher.ai as ai_mod
+    import vinted_publisher.barcode as barcode_mod
+    from vinted_publisher.inbox import (
+        detect_codes_in_image,
+        is_covered_lens_separator,
+        process_inbox,
+    )
+
+    sync = tmp_path / "sync"
+    sync.mkdir(parents=True)
+    state_path = tmp_path / "state.json"
+
+    # 1. Verify covered-lens detector separates dark/red-finger shots from normal photos
+    normal_p = tmp_path / "normal.jpg"
+    normal_p.write_bytes(_make_patterned_jpeg(1))
+    dark_p = tmp_path / "dark.jpg"
+    dark_p.write_bytes(_make_jpeg_bytes(color=(7, 6, 8), size=(320, 400)))
+    red_finger_p = tmp_path / "finger.jpg"
+    red_finger_p.write_bytes(_make_jpeg_bytes(color=(92, 20, 16), size=(320, 400)))
+    assert is_covered_lens_separator(normal_p) is False
+    assert is_covered_lens_separator(dark_p) is True
+    assert is_covered_lens_separator(red_finger_p) is True
+
+    # 2. Verify real 0-token zxing-cpp barcode decoding
+    bc_p = tmp_path / "ean.jpg"
+    bc_p.write_bytes(_make_ean13_jpeg("6298042001534"))
+    decoded = detect_codes_in_image(bc_p)
+    assert decoded and decoded[0]["query"] == "6298042001534"
+    assert decoded[0]["kind"] == "EAN-13"
+
+    # 3. Verify AI image downscaling & photo sampling (token optimization)
+    big_p = tmp_path / "big.jpg"
+    big_p.write_bytes(_make_patterned_jpeg(2, size=(2400, 1800)))
+    small_bytes, small_mime = ai_mod._prepare_ai_jpeg(big_p, max_side=768)
+    assert small_mime == "image/jpeg"
+    with Image.open(io.BytesIO(small_bytes)) as resized:
+        assert max(resized.size) <= 768
+    assert ai_mod._sample_photo_indices(8, 4) == [0, 2, 5, 7]
+
+    # 4. Drop flat photos into SYNC_DIR root:
+    #    Product A (2 photos ending with EAN-13)
+    #    Product B (2 photos ending with covered-lens dark shot -> deleted)
+    #    Product C (1 trailing photo waiting for delimiter)
+    (sync / "20261211_160001.jpg").write_bytes(_make_patterned_jpeg(1))
+    (sync / "20261211_160005.jpg").write_bytes(_make_ean13_jpeg("6298042001534"))
+    (sync / "20261211_160101.jpg").write_bytes(_make_patterned_jpeg(2))
+    (sync / "20261211_160104.jpg").write_bytes(_make_patterned_jpeg(3))
+    (sync / "20261211_160108.jpg").write_bytes(_make_jpeg_bytes(color=(6, 6, 7), size=(320, 400)))
+    (sync / "20261211_160201.jpg").write_bytes(_make_patterned_jpeg(4))
+
+    # Syncthing temp file in root must pause grouping cleanly
+    tmp_sync = sync / ".syncthing.20261211_160202.jpg.tmp"
+    tmp_sync.write_bytes(b"partial")
+    blocked = process_inbox(sync)
+    assert blocked["syncing"] is True
+    assert blocked["created"] == []
+    tmp_sync.unlink()
+
+    # Process flat inbox
+    res = process_inbox(sync)
+    assert res["syncing"] is False
+    assert len(res["created"]) == 2
+    assert res["created"][0]["folder"] == "6298042001534"
+    assert res["created"][0]["has_label"] is True
+    assert res["created"][0]["photo_count"] == 2
+    assert res["created"][1]["folder"].startswith("senza-etichetta-")
+    assert res["created"][1]["has_label"] is False
+    assert res["created"][1]["photo_count"] == 2
+    assert res["deleted_separators"] == ["20261211_160108.jpg"]
+    assert res["waiting"] == ["20261211_160201.jpg"]
+    assert not (sync / "20261211_160108.jpg").exists()
+
+    no_label_folder = res["created"][1]["folder"]
+
+    # 5. Verify API: overview inbox, signed inbox thumb, single-call web search for no-label, and label_status
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    research_calls: list[str] = []
+    ai_calls: list[tuple[str, bool]] = []
+
+    def fake_research(query: str, **_kw):
+        research_calls.append(query)
+        return {
+            "barcode": query,
+            "query": query,
+            "kind": "EAN-13",
+            "found": True,
+            "product_name": "French Avenue Perfume 100ml",
+            "brand": "French Avenue",
+            "specs": ["100 ml"],
+            "sources": [],
+            "providers_hit": ["openbeautyfacts"],
+        }
+
+    def fake_analyze(photos, *_args, enable_web_search: bool = False, web_sources_out=None, **_kwargs):
+        ai_calls.append((photos[0].parent.name, enable_web_search))
+        if enable_web_search and web_sources_out is not None:
+            web_sources_out.append({"title": "Web", "url": "https://example.com"})
+        return ListingData(title="Prodotto Test", description="Ok", price=30.0)
+
+    monkeypatch.setattr(barcode_mod, "research_product", fake_research)
+    monkeypatch.setattr(ai_mod, "analyze_and_generate", fake_analyze)
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    ov = client.get("/api/overview", headers=hdr)
+    assert ov.status_code == 200
+    inbox = ov.json()["inbox"]
+    assert inbox["waiting_count"] == 1
+    assert inbox["photos"][0]["filename"] == "20261211_160201.jpg"
+    # Signed inbox thumbnail works without Authorization header
+    thumb_resp = client.get(inbox["photos"][0]["thumb_url"])
+    assert thumb_resp.status_code == 200
+
+    # Run bulk scan on both grouped products (one with EAN-13, one without label)
+    scan_r = client.post("/api/jobs/scan", headers=hdr, json={})
+    assert scan_r.status_code == 200
+    for _ in range(50):
+        if not app.state.jobs.is_running():
+            break
+        time.sleep(0.02)
+
+    # Barcode item used research_product + enable_web_search=False
+    # No-label item skipped research_product and used single-call enable_web_search=True
+    assert research_calls == ["6298042001534"]
+    ai_map = dict(ai_calls)
+    assert ai_map["6298042001534"] is False
+    assert ai_map[no_label_folder] is True
+
+    it_bc = client.get("/api/items/6298042001534", headers=hdr).json()
+    it_nl = client.get(f"/api/items/{no_label_folder}", headers=hdr).json()
+    assert it_bc["label_status"] == "barcode"
+    assert it_nl["label_status"] == "none"
+    assert it_nl["barcode_info"]["kind"] == "NO_LABEL"
+    assert it_nl["barcode_info"]["has_label"] is False
+
+    # Flush remaining trailing waiting photo from PWA
+    flush_r = client.post("/api/inbox/flush", headers=hdr, json={"name": "", "auto_scan": False})
+    assert flush_r.status_code == 200
+    assert flush_r.json()["item"]["label_status"] == "none"
+    assert flush_r.json()["inbox"]["waiting_count"] == 0
+
+
+
 

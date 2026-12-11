@@ -211,6 +211,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
+  processInbox: (cfg: ServerConfig, autoScan = true) =>
+    request<{
+      created: { folder: string; photo_count: number; has_label: boolean; code: string | null; kind: string }[];
+      waiting: string[];
+      deleted_separators: string[];
+      syncing: boolean;
+      job?: JobRecord | null;
+    }>(cfg, `/api/inbox/process?auto_scan=${autoScan ? "true" : "false"}`, {
+      method: "POST",
+    }),
+  flushInbox: (cfg: ServerConfig, payload: { name?: string | null; auto_scan?: boolean }) =>
+    request<{
+      created: { folder: string; photo_count: number; has_label: boolean; code: string | null; kind: string };
+      item: InventoryItem;
+      job?: JobRecord | null;
+    }>(cfg, "/api/inbox/flush", {
+      method: "POST",
+      body: JSON.stringify({ name: payload.name ?? null, auto_scan: payload.auto_scan ?? true }),
+    }),
+  deleteInboxPhoto: (cfg: ServerConfig, filename: string) =>
+    request<{ deleted: boolean }>(cfg, `/api/inbox/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+    }),
   researchBarcode: (
     cfg: ServerConfig,
     folder: string,

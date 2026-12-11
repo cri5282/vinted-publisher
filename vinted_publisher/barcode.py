@@ -20,8 +20,9 @@ USER_AGENT = "vinted-publisher/0.3 (+https://github.com/cri5282/vinted-publisher
 BARCODE_KINDS = {"EAN-13", "EAN-8", "UPC-A", "GTIN-14", "ISBN-13", "ISBN-10", "BARCODE"}
 
 _GENERIC_FOLDER_RE = re.compile(
-    r"^(?:capo-\d{8}-\d{6}(?:-\d+)?|qr-\d{8}-\d{6}(?:-\d+)?|"
+    r"^(?:(?:capo|qr|senza-etichetta|no-code)-\d{8}-\d{6}(?:-\d+)?|"
     r"(?:nuova[\s_-]*cartella|new[\s_-]*folder|untitled|senza[\s_-]*titolo|"
+    r"senza[\s_-]*etichetta|senza[\s_-]*codice|no[\s_-]*code|"
     r"foto|photos|immagini|images|img|dcim|camera|vinted|prodotto|articolo|capo|item|test)(?:[\s_-]*\d+)?)$",
     re.IGNORECASE,
 )
@@ -129,7 +130,7 @@ def classify_lookup_query(text: str | None, *, allow_generic: bool = False) -> t
         and re.search(r"[A-Za-z]", raw)
         and len(re.findall(r"\d", raw)) >= 2
     ):
-        is_auto_folder = bool(re.fullmatch(r"(?:capo|qr)-\d{8}-\d{6}(?:-\d+)?", raw, re.IGNORECASE))
+        is_auto_folder = bool(re.fullmatch(r"(?:capo|qr|senza-etichetta|no-code)-\d{8}-\d{6}(?:-\d+)?", raw, re.IGNORECASE))
         if is_auto_folder and not allow_generic:
             return None
         # Distinguish compact SKU/model codes (WH-1000XM5, DZ5485-612, B09XS7JWHH) from multi-word slugs (sony_wh-1000xm5_nero)
@@ -701,6 +702,7 @@ def research_product(
     api_key: str = "",
     model: str = "gemini-3.8-flash",
     allow_generic: bool = False,
+    force_web: bool = False,
 ) -> dict[str, Any] | None:
     """Unified product research from barcode, QR URL/code, SKU/model, or product name."""
     classified = classify_lookup_query(raw_input, allow_generic=allow_generic)
@@ -709,9 +711,25 @@ def research_product(
     query, kind = classified
     if kind in BARCODE_KINDS:
         report = lookup_barcode_databases(query, kind)
+        # Token-saving shortcut: if free open DBs already returned rich product data, skip Gemini Search
+        if (
+            not force_web
+            and report.get("found")
+            and report.get("product_name")
+            and report.get("brand")
+            and (report.get("specs") or report.get("summary"))
+        ):
+            return report
     elif kind == "QR_URL":
         report = _empty_report(query, kind)
         _lookup_qr_url(query, report)
+        if (
+            not force_web
+            and report.get("found")
+            and report.get("product_name")
+            and report.get("summary")
+        ):
+            return report
     else:
         report = _empty_report(query, kind)
     return _research_with_gemini_search(query, kind, report, api_key=api_key, model=model)

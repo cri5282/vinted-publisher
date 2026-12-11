@@ -340,7 +340,7 @@ export function ServerView({
                 <h2 className="font-display text-lg font-bold">Auto-scansione Syncthing + Ricerca prodotto</h2>
               </div>
               <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
-                Quando sincronizzi una nuova cartella <code>SYNC_DIR/&lt;barcode, codice QR o nome prodotto&gt;/</code> dal telefono (eventualmente con un file <code>qr.txt</code> per link completi), il server attende il completamento ({overview.watcher.settle_seconds}s), esegue la ricerca approfondita sul prodotto e prepara la bozza in <strong>Da rivedere</strong> senza mai pubblicarla in automatico.
+                Puoi mettere tutte le foto direttamente dentro <code>SYNC_DIR</code> senza creare sottocartelle: l&apos;ultima foto con <strong>barcode/QR</strong> chiude e identifica il prodotto (0 token), mentre una <strong>foto scura col dito sull&apos;obiettivo</strong> chiude un articolo <strong>senza etichetta</strong> (scartando automaticamente la foto nera). Funzionano ancora anche le sottocartelle classiche.
               </p>
             </div>
             <button

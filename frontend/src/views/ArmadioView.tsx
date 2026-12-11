@@ -4,12 +4,15 @@ import {
   ExternalLink,
   FolderSync,
   Image as ImageIcon,
+  Layers,
   QrCode,
   RefreshCw,
   ScanBarcode,
   Search,
   Sparkles,
   Square,
+  Tag,
+  X,
 } from "lucide-react";
 import { resolveMediaUrl } from "../api";
 import { SeamProgress } from "../components/SeamProgress";
@@ -36,6 +39,9 @@ interface ArmadioViewProps {
   onSelectItem: (item: InventoryItem) => void;
   onStartScan: (folders?: string[]) => void;
   onStopJob: () => void;
+  onProcessInbox: () => Promise<void>;
+  onFlushInbox: (name?: string) => Promise<void>;
+  onDeleteInboxPhoto: (filename: string) => Promise<void>;
 }
 
 const FILTERS: { key: "all" | ItemStatus; label: string }[] = [
@@ -47,6 +53,16 @@ const FILTERS: { key: "all" | ItemStatus; label: string }[] = [
   { key: "published", label: "Pubblicati" },
   { key: "skipped", label: "Saltati" },
 ];
+
+function itemHasLabel(it: InventoryItem): boolean {
+  if (it.label_status === "barcode" || it.label_status === "qr") return true;
+  if (it.label_status === "none") return false;
+  return Boolean(
+    it.detected_barcode ||
+      it.detected_query_kind === "QR_URL" ||
+      it.detected_query_kind === "QR_CODE",
+  );
+}
 
 export function ArmadioView({
   config,
@@ -60,9 +76,15 @@ export function ArmadioView({
   onSelectItem,
   onStartScan,
   onStopJob,
+  onProcessInbox,
+  onFlushInbox,
+  onDeleteInboxPhoto,
 }: ArmadioViewProps) {
   const [filter, setFilter] = useState<"all" | ItemStatus>("all");
+  const [labelFilter, setLabelFilter] = useState<"all" | "labeled" | "unlabeled">("all");
   const [search, setSearch] = useState("");
+  const [inboxName, setInboxName] = useState("");
+  const [inboxBusy, setInboxBusy] = useState(false);
 
   const isScanning = job?.status === "running" && job.kind === "scan";
   const anyRunning = job?.status === "running";
@@ -87,11 +109,16 @@ export function ArmadioView({
   }, [job, events, isScanning]);
 
   const counts = useMemo(() => {
-    const map: Record<string, number> = { all: items.length };
+    const map: Record<string, number> = { all: items.length, labeled: 0, unlabeled: 0 };
     for (const it of items) {
       map[it.status] = (map[it.status] || 0) + 1;
       if (it.status === "pending") {
         map["new"] = (map["new"] || 0) + 1;
+      }
+      if (itemHasLabel(it)) {
+        map.labeled += 1;
+      } else {
+        map.unlabeled += 1;
       }
     }
     return map;
@@ -105,6 +132,8 @@ export function ArmadioView({
       } else if (filter !== "all" && it.status !== filter) {
         return false;
       }
+      if (labelFilter === "labeled" && !itemHasLabel(it)) return false;
+      if (labelFilter === "unlabeled" && itemHasLabel(it)) return false;
       if (!q) return true;
       const title = (it.listing_data?.title || "").toLowerCase();
       const brand = (it.listing_data?.brand || "").toLowerCase();
@@ -118,10 +147,11 @@ export function ArmadioView({
         query.includes(q)
       );
     });
-  }, [items, filter, search]);
+  }, [items, filter, labelFilter, search]);
 
   const newCount = counts["new"] || 0;
   const watcher = overview?.watcher;
+  const inbox = overview?.inbox;
 
   return (
     <div className="space-y-6">
@@ -216,46 +246,188 @@ export function ArmadioView({
         </section>
       )}
 
-      {/* Search + Filter Strip */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible">
-          {FILTERS.map((f) => {
-            const active = filter === f.key;
-            const c = counts[f.key] || 0;
-            return (
-              <button
-                key={f.key}
-                type="button"
-                onClick={() => setFilter(f.key)}
-                className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[0.84rem] font-bold transition-colors"
-                style={{
-                  background: active ? "var(--ink)" : "var(--tag)",
-                  color: active ? "var(--paper)" : "var(--ink)",
-                  border: `1px solid ${active ? "var(--ink)" : "var(--line)"}`,
-                }}
+      {/* Flat Inbox: Loose Waiting Photos Card */}
+      {inbox && inbox.waiting_count > 0 && (
+        <section className="paper-card p-4 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Layers size={16} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                <h2 className="font-display text-sm font-bold">
+                  {inbox.waiting_count}{" "}
+                  {inbox.waiting_count === 1 ? "foto in attesa" : "foto in attesa"} del separatore
+                </h2>
+                {inbox.syncing && (
+                  <span
+                    className="rounded-full px-2 py-0.5 text-[11px] font-bold"
+                    style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+                  >
+                    Syncthing in corso...
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                Scatta il <strong>barcode/QR</strong> per chiudere con etichetta, oppure fai una{" "}
+                <strong>foto scura col dito sull&apos;obiettivo</strong> per chiudere senza etichetta (o raggruppa qui sotto).
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm shrink-0"
+              disabled={inboxBusy || inbox.syncing}
+              onClick={async () => {
+                setInboxBusy(true);
+                try {
+                  await onProcessInbox();
+                } finally {
+                  setInboxBusy(false);
+                }
+              }}
+            >
+              <ScanBarcode size={14} strokeWidth={1.75} />
+              Rileva codici
+            </button>
+          </div>
+
+          <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
+            {inbox.photos.map((p) => (
+              <div
+                key={p.filename}
+                className="relative h-16 w-16 shrink-0 overflow-hidden rounded-lg border"
+                style={{ borderColor: "var(--line)", background: "var(--surface)" }}
               >
-                <span>{f.label}</span>
-                <span className="tabular-nums text-xs opacity-75">{c}</span>
-              </button>
-            );
-          })}
+                <img
+                  src={resolveMediaUrl(config, p.thumb_url)}
+                  alt={p.filename}
+                  loading="lazy"
+                  className="h-full w-full object-cover"
+                />
+                <button
+                  type="button"
+                  aria-label={`Rimuovi ${p.filename}`}
+                  title="Elimina foto dalla coda"
+                  disabled={inboxBusy}
+                  onClick={async () => {
+                    setInboxBusy(true);
+                    try {
+                      await onDeleteInboxPhoto(p.filename);
+                    } finally {
+                      setInboxBusy(false);
+                    }
+                  }}
+                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85"
+                >
+                  <X size={11} strokeWidth={2.2} />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              className="field-input flex-1 py-2 text-xs sm:text-sm"
+              placeholder="Opzionale: nome prodotto o codice (lascia vuoto per 'Senza etichetta')"
+              value={inboxName}
+              onChange={(e) => setInboxName(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn btn-primary btn-sm shrink-0"
+              disabled={inboxBusy || inbox.syncing}
+              onClick={async () => {
+                setInboxBusy(true);
+                try {
+                  await onFlushInbox(inboxName);
+                  setInboxName("");
+                } finally {
+                  setInboxBusy(false);
+                }
+              }}
+            >
+              <Sparkles size={14} strokeWidth={1.75} />
+              Raggruppa ora ({inbox.waiting_count})
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Search + Filter Strip */}
+      <div className="space-y-2.5">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="no-scrollbar flex items-center gap-1.5 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible">
+            {FILTERS.map((f) => {
+              const active = filter === f.key;
+              const c = counts[f.key] || 0;
+              return (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setFilter(f.key)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[0.84rem] font-bold transition-colors"
+                  style={{
+                    background: active ? "var(--ink)" : "var(--tag)",
+                    color: active ? "var(--paper)" : "var(--ink)",
+                    border: `1px solid ${active ? "var(--ink)" : "var(--line)"}`,
+                  }}
+                >
+                  <span>{f.label}</span>
+                  <span className="tabular-nums text-xs opacity-75">{c}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative w-full shrink-0 lg:w-60">
+            <Search
+              size={15}
+              strokeWidth={1.75}
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--muted)" }}
+            />
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Cerca titolo, brand..."
+              className="field-input py-2 pl-9 pr-3 text-sm"
+            />
+          </div>
         </div>
 
-        <div className="relative w-full shrink-0 lg:w-60">
-          <Search
-            size={15}
-            strokeWidth={1.75}
-            className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2"
-            style={{ color: "var(--muted)" }}
-          />
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Cerca titolo, brand..."
-            className="field-input py-2 pl-9 pr-3 text-sm"
-          />
-        </div>
+        {/* Con etichetta vs Senza etichetta quick filter */}
+        {items.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="mr-1 font-bold" style={{ color: "var(--muted)" }}>
+              Origine:
+            </span>
+            {(
+              [
+                { key: "all", label: "Tutti", count: items.length },
+                { key: "labeled", label: "Con etichetta (Barcode/QR)", count: counts.labeled || 0 },
+                { key: "unlabeled", label: "Senza etichetta", count: counts.unlabeled || 0 },
+              ] as const
+            ).map((opt) => {
+              const active = labelFilter === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setLabelFilter(opt.key)}
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-bold transition-colors"
+                  style={{
+                    background: active ? "var(--thread-soft)" : "transparent",
+                    color: active ? "var(--thread)" : "var(--muted)",
+                    border: `1px solid ${active ? "var(--thread)" : "var(--line)"}`,
+                  }}
+                >
+                  <span>{opt.label}</span>
+                  <span className="tabular-nums opacity-80">{opt.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Editorial 4:5 Portrait Grid */}
@@ -268,8 +440,8 @@ export function ArmadioView({
           </p>
           <p className="mt-1 max-w-md text-sm" style={{ color: "var(--muted)" }}>
             {items.length === 0
-              ? "Carica le foto direttamente dal telefono o sincronizza una cartella con Syncthing su SYNC_DIR."
-              : "Prova a cambiare filtro di stato o a svuotare la ricerca."}
+              ? "Metti le foto nella cartella Syncthing (ultima foto = barcode/QR oppure dito sull'obiettivo) o caricale da qui."
+              : "Prova a cambiare filtro di stato/etichetta o a svuotare la ricerca."}
           </p>
           {items.length === 0 && (
             <button type="button" className="btn btn-primary mt-5" onClick={onOpenUpload}>
@@ -347,7 +519,7 @@ export function ArmadioView({
                             ? "QR code / link pronto per ricerca"
                             : item.detected_query_kind === "PRODUCT_NAME"
                               ? "Nome prodotto pronto per ricerca"
-                              : "Pronto per analisi AI"}
+                              : "Senza etichetta · pronto per AI"}
                     </p>
                     {item.detected_barcode ? (
                       <p
@@ -366,15 +538,25 @@ export function ArmadioView({
                         <QrCode size={12} strokeWidth={1.75} className="shrink-0" />
                         <span className="truncate">{item.detected_query}</span>
                       </p>
-                    ) : item.barcode_info?.found ? (
+                    ) : item.label_status === "name" ? (
                       <p
                         className="mt-1 inline-flex max-w-full items-center gap-1 truncate text-[11px]"
-                        style={{ color: "var(--ok)" }}
+                        style={{ color: item.barcode_info?.found ? "var(--ok)" : "var(--muted)" }}
                       >
                         <Search size={12} strokeWidth={1.75} className="shrink-0" />
-                        <span className="truncate">Ricerca web verificata</span>
+                        <span className="truncate">
+                          {item.barcode_info?.found ? "Da nome · verificato" : "Da nome cartella"}
+                        </span>
                       </p>
-                    ) : null}
+                    ) : (
+                      <p
+                        className="mt-1 inline-flex max-w-full items-center gap-1 truncate text-[11px] font-bold"
+                        style={{ color: "var(--warn, #b45309)" }}
+                      >
+                        <Tag size={11} strokeWidth={1.75} className="shrink-0" />
+                        <span className="truncate">Senza etichetta</span>
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">

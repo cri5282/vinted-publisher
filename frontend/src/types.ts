@@ -51,6 +51,15 @@ export interface BarcodeInfo {
   searched_at: string;
 }
 
+export type LabelStatus = "barcode" | "qr" | "name" | "none";
+
+export interface InboxStatus {
+  waiting_count: number;
+  syncing: boolean;
+  zxing_available: boolean;
+  photos: PhotoItem[];
+}
+
 export interface InventoryItem {
   folder: string;
   status: ItemStatus;
@@ -61,6 +70,7 @@ export interface InventoryItem {
   detected_barcode?: string | null;
   detected_query?: string | null;
   detected_query_kind?: string | null;
+  label_status?: LabelStatus;
   photo_count: number;
   photos: PhotoItem[];
   draft_screenshot_url: string | null;
@@ -198,6 +208,7 @@ export interface OverviewResponse {
     fetched_at: string;
   };
   watcher?: WatcherStatus;
+  inbox?: InboxStatus;
   job: JobRecord | null;
   last_session: SessionInfo | null;
   remote_login: RemoteLoginStatus;

@@ -20,7 +20,16 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 import uvicorn
 
-from .barcode import classify_lookup_query, extract_barcode
+from .barcode import BARCODE_KINDS, classify_lookup_query, extract_barcode
+from .inbox import (
+    ZXING_AVAILABLE,
+    detect_codes_in_image,
+    flush_waiting_inbox,
+    has_root_syncthing_temp,
+    list_inbox_photos,
+    process_inbox,
+    resolve_inbox_photo,
+)
 from .jobs import JobBusyError, JobManager
 from .media import (
     HEIF_SUPPORTED,
@@ -123,6 +132,11 @@ class RepublishJobRequest(BaseModel):
 
 class FetchStyleRequest(BaseModel):
     limit: int | None = None
+
+
+class InboxFlushRequest(BaseModel):
+    name: str | None = None
+    auto_scan: bool = True
 
 
 def _parse_origins(raw: str | None) -> list[str]:
@@ -307,6 +321,17 @@ def create_app(
         else:
             det_q = classify_lookup_query(folder, allow_generic=False)
 
+        bi_kind = (barcode_info or {}).get("kind") or ""
+        det_kind = det_q[1] if det_q else ""
+        if detected_barcode or bi_kind in BARCODE_KINDS:
+            label_status = "barcode"
+        elif bi_kind in ("QR_URL", "QR_CODE") or det_kind in ("QR_URL", "QR_CODE"):
+            label_status = "qr"
+        elif bi_kind == "PRODUCT_NAME" or det_kind == "PRODUCT_NAME":
+            label_status = "name"
+        else:
+            label_status = "none"
+
         return {
             "folder": folder,
             "status": status,
@@ -317,10 +342,34 @@ def create_app(
             "detected_barcode": detected_barcode,
             "detected_query": det_q[0] if det_q else None,
             "detected_query_kind": det_q[1] if det_q else None,
+            "label_status": label_status,
             "photo_count": len(photo_items),
             "photos": photo_items,
             "draft_screenshot_url": shot_url,
             "has_files": len(photo_items) > 0,
+        }
+
+    def _serialize_inbox(sync: Path) -> dict[str, Any]:
+        loose = list_inbox_photos(sync)
+        photos = []
+        for idx, p in enumerate(loose):
+            res_id = f"inbox:{p.name}"
+            mq = _media_query(res_id)
+            q_full = f"?{mq}" if mq else ""
+            q_thumb = f"?thumb=1&{mq}" if mq else "?thumb=1"
+            photos.append(
+                {
+                    "index": idx,
+                    "filename": p.name,
+                    "url": f"/api/media/inbox/{p.name}{q_full}",
+                    "thumb_url": f"/api/media/inbox/{p.name}{q_thumb}",
+                }
+            )
+        return {
+            "waiting_count": len(photos),
+            "syncing": has_root_syncthing_temp(sync),
+            "zxing_available": ZXING_AVAILABLE,
+            "photos": photos,
         }
 
     def _collect_all_items() -> list[dict[str, Any]]:
@@ -392,6 +441,7 @@ def create_app(
                 "fetched_at": style_meta["fetched_at"],
             },
             "watcher": watcher.status(),
+            "inbox": _serialize_inbox(get_sync_dir()),
             "job": snap["job"],
             "last_session": snap["last_session"],
             "remote_login": remote_login.status(),
@@ -514,12 +564,86 @@ def create_app(
             saved_folder, saved_paths = save_uploaded_photos(get_sync_dir(), folder, raw_files)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
+
+        sync = get_sync_dir()
+        # 0-token local barcode/QR detection if user didn't provide an explicit folder name
+        if not (folder or "").strip() and saved_paths:
+            for p in reversed(saved_paths):
+                local_codes = detect_codes_in_image(p)
+                if local_codes:
+                    best = local_codes[0]
+                    if best["kind"] in BARCODE_KINDS:
+                        desired = best["query"]
+                        target = sync / desired
+                        if not target.exists():
+                            (sync / saved_folder).rename(target)
+                            saved_folder = desired
+                    else:
+                        (sync / saved_folder / "qr.txt").write_text(best["query"] + "\n", encoding="utf-8")
+                    break
+
         state = get_state()
         return {
             "folder": saved_folder,
             "uploaded": len(saved_paths),
-            "item": _serialize_item(saved_folder, state.get_processed(saved_folder), get_sync_dir()),
+            "item": _serialize_item(saved_folder, state.get_processed(saved_folder), sync),
         }
+
+    # --- Flat Photo Inbox (Barcode/QR & Covered-Lens Auto-Grouping) ---
+
+    @app.get("/api/inbox", dependencies=[Depends(require_auth)])
+    def get_inbox():
+        return _serialize_inbox(get_sync_dir())
+
+    @app.post("/api/inbox/process", dependencies=[Depends(require_auth)])
+    def trigger_inbox_process(auto_scan: bool = Query(default=True)):
+        sync = get_sync_dir()
+        res = process_inbox(sync)
+        job = None
+        created_folders = [c["folder"] for c in res.get("created") or []]
+        if auto_scan and created_folders and get_api_key() and not jobs.is_running():
+            try:
+                job = jobs.start_scan(created_folders, source="inbox")
+            except JobBusyError:
+                job = None
+        return {
+            **res,
+            "inbox": _serialize_inbox(sync),
+            "job": job,
+        }
+
+    @app.post("/api/inbox/flush", dependencies=[Depends(require_auth)])
+    def trigger_inbox_flush(body: InboxFlushRequest):
+        sync = get_sync_dir()
+        try:
+            created = flush_waiting_inbox(sync, name=body.name)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        job = None
+        if body.auto_scan and get_api_key() and not jobs.is_running():
+            try:
+                job = jobs.start_scan([created["folder"]], source="inbox-flush")
+            except JobBusyError:
+                job = None
+        state = get_state()
+        return {
+            "created": created,
+            "item": _serialize_item(created["folder"], state.get_processed(created["folder"]), sync),
+            "inbox": _serialize_inbox(sync),
+            "job": job,
+        }
+
+    @app.delete("/api/inbox/{filename}", dependencies=[Depends(require_auth)])
+    def delete_inbox_photo(filename: str):
+        sync = get_sync_dir()
+        try:
+            target = resolve_inbox_photo(sync, filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not target or not target.exists():
+            raise HTTPException(status_code=404, detail="Foto in coda non trovata.")
+        target.unlink()
+        return {"deleted": True, "inbox": _serialize_inbox(sync)}
 
     @app.post("/api/items/{folder}/photos", dependencies=[Depends(require_auth)])
     async def add_photos(folder: str, files: list[UploadFile] = File(...)):
@@ -570,6 +694,29 @@ def create_app(
         return {"deleted": True, "item": _serialize_item(folder, state.get_processed(folder), sync)}
 
     # --- Protected Media Endpoints ---
+
+    @app.get("/api/media/inbox/{filename}")
+    def serve_inbox_photo(
+        request: Request,
+        filename: str,
+        thumb: bool = Query(default=False),
+        mt: str | None = Query(default=None),
+    ):
+        try:
+            filename = validate_segment(filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        require_media_auth(request, f"inbox:{filename}", mt)
+        path = resolve_inbox_photo(get_sync_dir(), filename)
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="Foto non trovata.")
+        if thumb:
+            try:
+                tpath = ensure_thumbnail(path, "__inbox__")
+                return FileResponse(tpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=120"})
+            except Exception:
+                pass
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=120"})
 
     @app.get("/api/media/photo/{folder}/{filename}")
     def serve_photo(

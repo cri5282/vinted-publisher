@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .inbox import has_root_syncthing_temp, process_inbox, root_inbox_signature
 from .jobs import JobBusyError, JobManager
 from .media import HINT_EXTS, IMAGE_EXTS
 from .models import StateStore
@@ -51,7 +52,7 @@ def _folder_signature(folder_path: Path) -> tuple[int, float]:
 
 
 class SyncWatcher:
-    """Polls SYNC_DIR and automatically runs barcode lookup + Gemini draft generation for new settled folders."""
+    """Polls SYNC_DIR, auto-groups flat inbox photos by barcode/QR or covered-lens delimiter, and triggers analysis."""
 
     def __init__(
         self,
@@ -79,6 +80,9 @@ class SyncWatcher:
         self._thread: threading.Thread | None = None
         # folder -> (signature, first_seen_stable_monotonic)
         self._pending: dict[str, tuple[tuple[int, float], float]] = {}
+        # flat root inbox settle state: (signature, first_seen_stable_monotonic)
+        self._root_pending: tuple[tuple[int, float, int], float] | None = None
+        self._decode_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
         self._last_check_at: str | None = None
         self._last_triggered: dict[str, str] | None = None
         self._last_error: str | None = None
@@ -99,6 +103,7 @@ class SyncWatcher:
             self._enabled = enabled
             if not enabled:
                 self._pending.clear()
+                self._root_pending = None
         return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -129,6 +134,37 @@ class SyncWatcher:
         if not sync.exists() or not sync.is_dir():
             return []
 
+        ready: list[str] = []
+
+        # 1. Flat inbox in SYNC_DIR root: settle first, then split by barcode/QR or dark shot (0 tokens)
+        if has_root_syncthing_temp(sync):
+            with self._lock:
+                self._root_pending = None
+        else:
+            root_sig = root_inbox_signature(sync)
+            if root_sig[0] > 0:
+                should_process_root = False
+                with self._lock:
+                    if self._root_pending is None or self._root_pending[0] != root_sig:
+                        self._root_pending = (root_sig, now_mono)
+                    elif now_mono - self._root_pending[1] >= self._settle_seconds:
+                        should_process_root = True
+                if should_process_root:
+                    try:
+                        res = process_inbox(sync, cache=self._decode_cache)
+                        for item in res.get("created") or []:
+                            ready.append(item["folder"])
+                        # Refresh root signature after moving completed groups
+                        after_sig = root_inbox_signature(sync)
+                        with self._lock:
+                            self._root_pending = (after_sig, now_mono) if after_sig[0] > 0 else None
+                    except Exception as e:
+                        with self._lock:
+                            self._last_error = str(e)
+            else:
+                with self._lock:
+                    self._root_pending = None
+
         if not self._api_key_fn():
             return []
 
@@ -136,8 +172,8 @@ class SyncWatcher:
         state.reload()
         state.prune_missing(sync)
 
-        ready: list[str] = []
         seen_now: set[str] = set()
+        ready_set = set(ready)
 
         try:
             subdirs = sorted(
@@ -151,7 +187,7 @@ class SyncWatcher:
 
         for d in subdirs:
             folder = d.name
-            if state.is_processed(folder):
+            if folder in ready_set or state.is_processed(folder):
                 continue
             if _has_syncthing_temp_files(d):
                 # Still syncing from phone: reset settle timer
@@ -171,6 +207,7 @@ class SyncWatcher:
                     self._pending[folder] = (sig, now_mono)
                 elif now_mono - prev[1] >= self._settle_seconds:
                     ready.append(folder)
+                    ready_set.add(folder)
 
         with self._lock:
             for stale in list(self._pending.keys()):

@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable
 
 from . import ai, barcode, browser
+from .inbox import detect_codes_in_image, process_inbox
 from .media import draft_screenshot_path, ordered_photos, read_folder_hint, resolve_folder_photos
 from .models import ListingData, StateStore, Status
 from .scanner import scan_directory
@@ -241,6 +242,12 @@ class JobManager:
                 if photos:
                     targets.append((f, photos))
         else:
+            inbox_res = process_inbox(sync_dir)
+            if inbox_res.get("created"):
+                self._emit(
+                    "log",
+                    message=f"Raggruppati automaticamente {len(inbox_res['created'])} articoli dalla cartella principale.",
+                )
             scanned = scan_directory(sync_dir)
             targets = [
                 (it.folder, it.photos)
@@ -279,6 +286,15 @@ class JobManager:
 
             classified = barcode.classify_lookup_query(candidate_raw, allow_generic=is_explicit)
             barcode_info = prev_rec.get("barcode_info")
+
+            # 0-token local barcode/QR check inside folder photos (check last photo first)
+            if not classified and not folder.lower().startswith(("senza-etichetta", "no-code")):
+                for photo_path in reversed(photos):
+                    local_codes = detect_codes_in_image(photo_path)
+                    if local_codes:
+                        classified = (local_codes[0]["query"], local_codes[0]["kind"])
+                        break
+
             query_str = classified[0] if classified else None
             query_kind = classified[1] if classified else None
 
@@ -310,10 +326,14 @@ class JobManager:
                         api_key=api_key,
                         model=model_name,
                         allow_generic=True,
+                        force_web=bool(overrides.get(folder)),
                     )
+                    if barcode_info is not None:
+                        barcode_info["has_label"] = query_kind in barcode.BARCODE_KINDS or query_kind in ("QR_URL", "QR_CODE")
                 except Exception:
                     pass
 
+            no_label = not bool(classified)
             found_label = (
                 f" ({barcode_info['product_name'][:40]})"
                 if barcode_info and barcode_info.get("found") and barcode_info.get("product_name")
@@ -328,10 +348,15 @@ class JobManager:
                 stage="ai",
                 barcode=query_str,
                 query=query_str,
-                query_kind=query_kind,
-                message=f"Generazione bozza AI da {len(photos)} foto{found_label}...",
+                query_kind=query_kind or "NO_LABEL",
+                message=(
+                    f"Senza etichetta: analisi foto + web in chiamata unica ({len(photos)} foto)..."
+                    if no_label
+                    else f"Generazione bozza AI da {len(photos)} foto{found_label}..."
+                ),
             )
             try:
+                web_sources: list[dict[str, str]] = []
                 listing = ai.analyze_and_generate(
                     photos,
                     style,
@@ -340,7 +365,20 @@ class JobManager:
                     barcode_report=barcode_info,
                     templates=templates,
                     forced_product_type=product_type,
+                    enable_web_search=no_label,
+                    web_sources_out=web_sources,
                 )
+                if no_label:
+                    barcode_info = {
+                        "barcode": "",
+                        "query": "",
+                        "kind": "NO_LABEL",
+                        "found": False,
+                        "has_label": False,
+                        "sources": web_sources,
+                        "providers_hit": ["vision_web_search"] if web_sources else ["vision_only"],
+                        "searched_at": datetime.now().isoformat(),
+                    }
                 state.reload()
                 state.mark(folder, Status.ANALYZED, listing_data=listing, barcode_info=barcode_info)
                 ok += 1
@@ -355,7 +393,7 @@ class JobManager:
                     product_type=listing.product_type,
                     barcode=(barcode_info.get("barcode") if barcode_info else None) or query_str,
                     query=(barcode_info.get("query") if barcode_info else None) or query_str,
-                    query_kind=(barcode_info.get("kind") if barcode_info else None) or query_kind,
+                    query_kind=(barcode_info.get("kind") if barcode_info else None) or query_kind or "NO_LABEL",
                     barcode_found=bool(barcode_info and barcode_info.get("found")),
                     message="Bozza pronta per revisione",
                 )

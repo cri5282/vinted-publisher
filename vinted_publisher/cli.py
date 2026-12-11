@@ -79,6 +79,14 @@ def scan():
         console.print("Configura SYNC_DIR nel file .env")
         return
 
+    from .inbox import process_inbox
+
+    inbox_res = process_inbox(sync)
+    if inbox_res["created"]:
+        console.print(
+            f"[cyan]Raggruppati automaticamente {len(inbox_res['created'])} articoli dalla cartella principale.[/cyan]"
+        )
+
     state = _state()
     items = scan_directory(sync)
     new_items = [it for it in items if not state.is_processed(it.folder)]
@@ -112,6 +120,8 @@ def scan():
                 )
                 if barcode_info and barcode_info.get("found"):
                     console.print(f"  [green]✓[/green] Trovato: {barcode_info.get('product_name', '?')}")
+            no_label = not detected
+            web_sources: list[dict[str, str]] = []
             listing = analyze_and_generate(
                 item.photos,
                 style,
@@ -119,7 +129,19 @@ def scan():
                 model=model_name,
                 barcode_report=barcode_info,
                 templates=templates,
+                enable_web_search=no_label,
+                web_sources_out=web_sources,
             )
+            if no_label:
+                barcode_info = {
+                    "barcode": "",
+                    "query": "",
+                    "kind": "NO_LABEL",
+                    "found": False,
+                    "has_label": False,
+                    "sources": web_sources,
+                    "providers_hit": ["vision_web_search"] if web_sources else ["vision_only"],
+                }
             state.mark(item.folder, Status.ANALYZED, listing_data=listing, barcode_info=barcode_info)
             console.print(f"  [green]✓[/green] {listing.title} — €{listing.price:.2f}")
         except Exception as e:

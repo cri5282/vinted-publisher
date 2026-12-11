@@ -30,6 +30,7 @@ import {
 import { StatusBadge } from "./StatusBadge";
 
 function lookupKindLabel(kind: string): string {
+  if (kind === "NO_LABEL") return "Senza etichetta";
   if (kind === "QR_URL") return "Link QR verificato";
   if (kind === "QR_CODE") return "Codice QR verificato";
   if (kind === "PRODUCT_NAME") return "Ricerca web verificata";
@@ -425,14 +426,21 @@ export function ItemEditorDrawer({
                   )}
                   <h3 className="font-display text-sm font-bold">Ricerca prodotto (Barcode, QR o Nome)</h3>
                 </div>
-                {item.barcode_info?.found && (
+                {item.barcode_info?.found ? (
                   <span
                     className="rounded-full px-2.5 py-0.5 text-[11px] font-bold"
                     style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
                   >
                     {lookupKindLabel(item.barcode_info.kind)}
                   </span>
-                )}
+                ) : item.label_status === "none" || item.barcode_info?.kind === "NO_LABEL" ? (
+                  <span
+                    className="rounded-full px-2.5 py-0.5 text-[11px] font-bold"
+                    style={{ background: "var(--warn-soft, var(--tag))", color: "var(--warn, var(--muted))" }}
+                  >
+                    Senza etichetta · da foto
+                  </span>
+                ) : null}
               </div>
 
               <div className="flex flex-col gap-2 sm:flex-row">
@@ -510,9 +518,11 @@ export function ItemEditorDrawer({
                 </div>
               ) : (
                 <p className="text-xs" style={{ color: "var(--muted)" }}>
-                  {item.barcode_info
-                    ? `Nessun riscontro certo per "${item.barcode_info.query || item.barcode_info.barcode}": inserzione basata sulle foto.`
-                    : "Se la cartella Syncthing si chiama col codice a barre, nome prodotto o contiene qr.txt, la ricerca parte in automatico. Puoi anche cercare qui sopra manualmente."}
+                  {item.barcode_info?.kind === "NO_LABEL"
+                    ? "Articolo senza etichetta/barcode: identificato in 1 sola chiamata Gemini dalle foto + ricerca web. Se vuoi rifinirlo, inserisci qui sopra nome prodotto o codice."
+                    : item.barcode_info
+                      ? `Nessun riscontro certo per "${item.barcode_info.query || item.barcode_info.barcode}": inserzione basata sulle foto.`
+                      : "Se l'ultima foto ha un barcode/QR (o una foto scura per chiudere un articolo senza etichetta), viene elaborato in automatico."}
                 </p>
               )}
             </section>
