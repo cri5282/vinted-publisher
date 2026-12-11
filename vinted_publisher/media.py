@@ -8,6 +8,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PIL import Image, ImageOps
 
@@ -21,6 +22,8 @@ except Exception:
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif"}
 CONVERT_TO_JPEG_EXTS = {".heic", ".heif"}
+HINT_EXTS = {".txt", ".url"}
+HINT_PRIORITY = ("qr.txt", "link.txt", "info.txt", "prodotto.txt")
 
 APP_DATA_DIR = Path.home() / ".vinted-publisher"
 THUMBS_DIR = APP_DATA_DIR / "thumbs"
@@ -37,11 +40,80 @@ def sanitize_folder_name(raw: str) -> str:
     return cleaned[:80]
 
 
+def suggest_folder_slug(raw: str) -> str:
+    """Turn a URL, QR payload, or product name into a clean folder name."""
+    stripped = raw.strip()
+    if stripped.lower().startswith(("http://", "https://")):
+        try:
+            parsed = urlparse(stripped)
+            host = (parsed.hostname or "").lower()
+            if host.startswith("www."):
+                host = host[4:]
+            host_label = host.split(".")[0] if host else ""
+            segs = [s for s in parsed.path.split("/") if s]
+            last_seg = ""
+            if segs:
+                last_seg = re.sub(r"\.(?:html?|php|aspx?)$", "", segs[-1], flags=re.IGNORECASE)
+            joined = "-".join(p for p in (host_label, last_seg) if p)
+            slug = sanitize_folder_name(joined)
+            if slug:
+                return slug
+        except Exception:
+            pass
+        return f"qr-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    return sanitize_folder_name(stripped)
+
+
 def validate_segment(segment: str) -> str:
     """Validate an existing path segment (folder or filename) against traversal."""
     if not segment or "/" in segment or "\\" in segment or segment in {".", ".."}:
         raise ValueError(f"Nome non valido: {segment!r}")
     return segment
+
+
+def read_folder_hint(sync_dir: Path, folder: str) -> str | None:
+    """Read optional sidecar hint file (qr.txt, link.txt, info.txt, prodotto.txt, or *.url) in a folder."""
+    folder = validate_segment(folder)
+    if not sync_dir.exists():
+        return None
+    sub = sync_dir / folder
+    if not sub.is_dir():
+        return None
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for name in HINT_PRIORITY:
+        p = sub / name
+        if p.is_file():
+            candidates.append(p)
+            seen.add(p)
+    try:
+        others = sorted(
+            (p for p in sub.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in HINT_EXTS and p not in seen),
+            key=lambda p: p.name.lower(),
+        )
+        candidates.extend(others)
+    except OSError:
+        pass
+
+    for p in candidates:
+        try:
+            with p.open("rb") as fh:
+                raw = fh.read(4096).decode("utf-8", errors="ignore")
+        except OSError:
+            continue
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        if p.suffix.lower() == ".url":
+            for ln in lines:
+                if ln.lower().startswith("url="):
+                    val = ln.split("=", 1)[1].strip()
+                    if val:
+                        return val[:500]
+            continue
+        return lines[0][:500]
+    return None
 
 
 def resolve_folder_photos(sync_dir: Path, folder: str) -> list[Path]:
@@ -117,7 +189,7 @@ def save_uploaded_photos(
         raise ValueError("Nessuna foto caricata.")
 
     sync_dir.mkdir(parents=True, exist_ok=True)
-    safe = sanitize_folder_name(folder_name or "")
+    safe = suggest_folder_slug(folder_name or "")
     if not safe:
         safe = f"capo-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
@@ -131,6 +203,13 @@ def save_uploaded_photos(
         target_dir = sync_dir / safe
 
     target_dir.mkdir(parents=True, exist_ok=True)
+    if folder_name:
+        raw_clean = folder_name.strip()
+        if "://" in raw_clean or any(ch in raw_clean for ch in "/?=&:|{}"):
+            try:
+                (target_dir / "qr.txt").write_text(raw_clean + "\n", encoding="utf-8")
+            except OSError:
+                pass
     saved: list[Path] = []
 
     for idx, (orig_name, raw_bytes) in enumerate(files, 1):

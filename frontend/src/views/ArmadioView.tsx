@@ -4,6 +4,7 @@ import {
   ExternalLink,
   FolderSync,
   Image as ImageIcon,
+  QrCode,
   RefreshCw,
   ScanBarcode,
   Search,
@@ -101,11 +102,13 @@ export function ArmadioView({
       const title = (it.listing_data?.title || "").toLowerCase();
       const brand = (it.listing_data?.brand || "").toLowerCase();
       const barcode = (it.detected_barcode || it.barcode_info?.barcode || "").toLowerCase();
+      const query = (it.detected_query || it.barcode_info?.query || "").toLowerCase();
       return (
         it.folder.toLowerCase().includes(q) ||
         title.includes(q) ||
         brand.includes(q) ||
-        barcode.includes(q)
+        barcode.includes(q) ||
+        query.includes(q)
       );
     });
   }, [items, filter, search]);
@@ -183,7 +186,7 @@ export function ArmadioView({
         <section className="paper-card p-4 space-y-3">
           <div className="flex items-center justify-between gap-3">
             <div className="text-sm font-bold">
-              Ricerca barcode &amp; Analisi Gemini in corso
+              Ricerca prodotto &amp; Analisi Gemini in corso
               {scanProgress.total > 0 && (
                 <span className="ml-2 tabular-nums" style={{ color: "var(--muted)" }}>
                   {scanProgress.done} / {scanProgress.total}
@@ -333,17 +336,38 @@ export function ArmadioView({
                         ? [ld.brand, ld.size].filter(Boolean).join(" · ") || item.folder
                         : item.detected_barcode
                           ? "Codice a barre pronto per ricerca"
-                          : "Pronto per analisi AI"}
+                          : item.detected_query_kind === "QR_URL" || item.detected_query_kind === "QR_CODE"
+                            ? "QR code / link pronto per ricerca"
+                            : item.detected_query_kind === "PRODUCT_NAME"
+                              ? "Nome prodotto pronto per ricerca"
+                              : "Pronto per analisi AI"}
                     </p>
-                    {item.detected_barcode && (
+                    {item.detected_barcode ? (
                       <p
-                        className="mt-1 inline-flex items-center gap-1 font-mono text-[11px]"
+                        className="mt-1 inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px]"
                         style={{ color: item.barcode_info?.found ? "var(--ok)" : "var(--muted)" }}
                       >
-                        <ScanBarcode size={12} strokeWidth={1.75} />
-                        {item.detected_barcode}
+                        <ScanBarcode size={12} strokeWidth={1.75} className="shrink-0" />
+                        <span className="truncate">{item.detected_barcode}</span>
                       </p>
-                    )}
+                    ) : item.detected_query &&
+                      (item.detected_query_kind === "QR_URL" || item.detected_query_kind === "QR_CODE") ? (
+                      <p
+                        className="mt-1 inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px]"
+                        style={{ color: item.barcode_info?.found ? "var(--ok)" : "var(--muted)" }}
+                      >
+                        <QrCode size={12} strokeWidth={1.75} className="shrink-0" />
+                        <span className="truncate">{item.detected_query}</span>
+                      </p>
+                    ) : item.barcode_info?.found ? (
+                      <p
+                        className="mt-1 inline-flex max-w-full items-center gap-1 truncate text-[11px]"
+                        style={{ color: "var(--ok)" }}
+                      >
+                        <Search size={12} strokeWidth={1.75} className="shrink-0" />
+                        <span className="truncate">Ricerca web verificata</span>
+                      </p>
+                    ) : null}
                   </div>
 
                   <div className="flex items-center justify-between gap-2 pt-1">

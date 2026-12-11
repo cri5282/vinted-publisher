@@ -13,6 +13,7 @@ from rich.prompt import Prompt, Confirm
 
 from .models import StateStore, Status, ListingData
 from .scanner import scan_directory
+from .media import read_folder_hint
 from .ai import analyze_and_generate, default_gemini_model
 from . import barcode as barcode_mod
 from . import browser
@@ -99,10 +100,16 @@ def scan():
         console.print(f"\n📸 Analizzo [bold]{item.folder}[/bold] ({len(item.photos)} foto)...")
         try:
             barcode_info = None
-            detected = barcode_mod.extract_barcode(item.folder)
+            hint = read_folder_hint(sync, item.folder)
+            detected = barcode_mod.classify_lookup_query(hint or item.folder, allow_generic=bool(hint))
             if detected:
-                console.print(f"  🔎 Ricerca codice a barre {detected[1]} [cyan]{detected[0]}[/cyan]...")
-                barcode_info = barcode_mod.research_barcode(detected[0], api_key=api_key, model=model_name)
+                console.print(f"  🔎 Ricerca {detected[1]} [cyan]{detected[0]}[/cyan]...")
+                barcode_info = barcode_mod.research_product(
+                    detected[0],
+                    api_key=api_key,
+                    model=model_name,
+                    allow_generic=True,
+                )
                 if barcode_info and barcode_info.get("found"):
                     console.print(f"  [green]✓[/green] Trovato: {barcode_info.get('product_name', '?')}")
             listing = analyze_and_generate(

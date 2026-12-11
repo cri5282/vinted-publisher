@@ -220,9 +220,9 @@ export function App() {
         reanalyze: true,
         product_type: productType ?? null,
       });
-      notify(`Ricerca approfondita codice a barre ${barcode} avviata.`);
+      notify(`Ricerca approfondita per "${barcode}" avviata.`);
     } catch (e) {
-      notify(e instanceof ApiError ? e.message : "Errore avvio ricerca codice a barre.", "err");
+      notify(e instanceof ApiError ? e.message : "Errore avvio ricerca prodotto.", "err");
     }
   }
 

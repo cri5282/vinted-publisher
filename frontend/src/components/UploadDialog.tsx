@@ -111,16 +111,19 @@ export function UploadDialog({ open, onOpenChange, config, onUploaded }: UploadD
           <form onSubmit={handleSubmit} className="mt-5 space-y-4">
             <div>
               <label className="field-label" htmlFor="upload-folder">
-                Codice a barre o nome cartella (opzionale)
+                Nome prodotto, codice a barre o QR/link (opzionale)
               </label>
               <input
                 id="upload-folder"
                 type="text"
                 className="field-input"
-                placeholder="es. 8001234567890 oppure giacca-carhartt-nera"
+                placeholder="es. Nike Air Force 1 07, 8001234567890 o https://..."
                 value={folder}
                 onChange={(e) => setFolder(e.target.value)}
               />
+              <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                Il server usa questo riferimento per cercare specifiche e prezzo di listino sul web.
+              </p>
             </div>
 
             <div

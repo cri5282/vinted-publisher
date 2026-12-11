@@ -7,6 +7,7 @@ import {
   ExternalLink,
   ImagePlus,
   Loader2,
+  QrCode,
   RotateCcw,
   Save,
   ScanBarcode,
@@ -27,6 +28,13 @@ import {
   VINTED_GENDERS,
 } from "../utils";
 import { StatusBadge } from "./StatusBadge";
+
+function lookupKindLabel(kind: string): string {
+  if (kind === "QR_URL") return "Link QR verificato";
+  if (kind === "QR_CODE") return "Codice QR verificato";
+  if (kind === "PRODUCT_NAME") return "Ricerca web verificata";
+  return `${kind} verificato`;
+}
 
 interface ItemEditorDrawerProps {
   item: InventoryItem | null;
@@ -86,7 +94,13 @@ export function ItemEditorDrawer({
     setForm(ld);
     setCategoryText((ld.category_path || []).join(" > "));
     setPriceText(ld.price ? String(ld.price) : "");
-    setBarcodeInput(item.barcode_info?.barcode || item.detected_barcode || "");
+    setBarcodeInput(
+      item.barcode_info?.query ||
+        item.barcode_info?.barcode ||
+        item.detected_query ||
+        item.detected_barcode ||
+        "",
+    );
     const ordered = orderedItemPhotos(item);
     setOrder(ordered.map((p) => p.index));
     setError(null);
@@ -397,19 +411,26 @@ export function ItemEditorDrawer({
               )}
             </section>
 
-            {/* Barcode Deep Research Dossier */}
+            {/* Barcode / QR / Product Deep Research Dossier */}
             <section className="paper-card p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <ScanBarcode size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
-                  <h3 className="font-display text-sm font-bold">Codice a barre &amp; Ricerca prodotto</h3>
+                  {(item.barcode_info?.kind || item.detected_query_kind) === "QR_URL" ||
+                  (item.barcode_info?.kind || item.detected_query_kind) === "QR_CODE" ? (
+                    <QrCode size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  ) : (item.barcode_info?.kind || item.detected_query_kind) === "PRODUCT_NAME" ? (
+                    <Search size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  ) : (
+                    <ScanBarcode size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  )}
+                  <h3 className="font-display text-sm font-bold">Ricerca prodotto (Barcode, QR o Nome)</h3>
                 </div>
                 {item.barcode_info?.found && (
                   <span
                     className="rounded-full px-2.5 py-0.5 text-[11px] font-bold"
                     style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
                   >
-                    {item.barcode_info.kind} verificato
+                    {lookupKindLabel(item.barcode_info.kind)}
                   </span>
                 )}
               </div>
@@ -417,9 +438,8 @@ export function ItemEditorDrawer({
               <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   type="text"
-                  inputMode="numeric"
-                  className="field-input flex-1 py-2 font-mono text-sm"
-                  placeholder="EAN-13 / ISBN / UPC (es. 8001234567890)"
+                  className="field-input flex-1 py-2 text-sm"
+                  placeholder="Barcode (EAN/ISBN), link/testo QR o nome prodotto (es. Sony WH-1000XM5)"
                   value={barcodeInput}
                   onChange={(e) => setBarcodeInput(e.target.value)}
                 />
@@ -491,8 +511,8 @@ export function ItemEditorDrawer({
               ) : (
                 <p className="text-xs" style={{ color: "var(--muted)" }}>
                   {item.barcode_info
-                    ? `Nessun riscontro certo per ${item.barcode_info.barcode}: inserzione basata sulle foto.`
-                    : "Se la cartella Syncthing si chiama col codice a barre (EAN/ISBN), la ricerca parte in automatico."}
+                    ? `Nessun riscontro certo per "${item.barcode_info.query || item.barcode_info.barcode}": inserzione basata sulle foto.`
+                    : "Se la cartella Syncthing si chiama col codice a barre, nome prodotto o contiene qr.txt, la ricerca parte in automatico. Puoi anche cercare qui sopra manualmente."}
                 </p>
               )}
             </section>

@@ -337,10 +337,10 @@ export function ServerView({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <FolderSync size={18} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
-                <h2 className="font-display text-lg font-bold">Auto-scansione Syncthing + Codice a barre</h2>
+                <h2 className="font-display text-lg font-bold">Auto-scansione Syncthing + Ricerca prodotto</h2>
               </div>
               <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
-                Quando sincronizzi una nuova cartella <code>SYNC_DIR/&lt;codice-a-barre&gt;/</code> dal telefono, il server attende il completamento ({overview.watcher.settle_seconds}s), esegue la ricerca approfondita sul codice a barre e prepara la bozza in <strong>Da rivedere</strong> senza mai pubblicarla in automatico.
+                Quando sincronizzi una nuova cartella <code>SYNC_DIR/&lt;barcode, codice QR o nome prodotto&gt;/</code> dal telefono (eventualmente con un file <code>qr.txt</code> per link completi), il server attende il completamento ({overview.watcher.settle_seconds}s), esegue la ricerca approfondita sul prodotto e prepara la bozza in <strong>Da rivedere</strong> senza mai pubblicarla in automatico.
               </p>
             </div>
             <button

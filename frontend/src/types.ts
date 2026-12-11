@@ -36,6 +36,7 @@ export interface BarcodeSource {
 
 export interface BarcodeInfo {
   barcode: string;
+  query?: string;
   kind: string;
   found: boolean;
   product_name: string;
@@ -58,6 +59,8 @@ export interface InventoryItem {
   processed_at: string;
   barcode_info?: BarcodeInfo | null;
   detected_barcode?: string | null;
+  detected_query?: string | null;
+  detected_query_kind?: string | null;
   photo_count: number;
   photos: PhotoItem[];
   draft_screenshot_url: string | null;

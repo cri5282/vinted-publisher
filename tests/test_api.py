@@ -223,3 +223,144 @@ def test_sync_watcher_waits_for_syncthing_and_settle(tmp_path: Path):
     assert watcher.scan_once() == ["8001234567890"]
     assert triggered == [["8001234567890"]]
 
+
+def test_product_lookup_classification_gs1_ssrf_and_hints(tmp_path: Path):
+    from vinted_publisher.barcode import (
+        _is_safe_public_url,
+        classify_lookup_query,
+        extract_barcode,
+    )
+    from vinted_publisher.media import read_folder_hint
+
+    # Existing formats + GS1 AI (01) 14-digit GTIN normalization
+    assert extract_barcode("(01)08001234567890") == ("8001234567890", "EAN-13")
+    assert extract_barcode("0118001234567897") == ("18001234567897", "GTIN-14")
+    assert extract_barcode("8001234567890") == ("8001234567890", "EAN-13")
+    assert extract_barcode("978-88-04-66823-7") == ("9788804668237", "ISBN-13")
+    assert extract_barcode("012345678905") == ("012345678905", "UPC-A")
+    assert extract_barcode("giacca-carhartt-nera") is None
+
+    # Classification across barcode, QR URL, QR code/SKU, product name, and generic folders
+    assert classify_lookup_query("8001234567890") == ("8001234567890", "EAN-13")
+    assert classify_lookup_query("978-88-04-66823-7") == ("9788804668237", "ISBN-13")
+    assert classify_lookup_query("https://www.sony.it/electronics/wh-1000xm5") == (
+        "https://www.sony.it/electronics/wh-1000xm5",
+        "QR_URL",
+    )
+    assert classify_lookup_query("SKU-AB1234") == ("AB1234", "QR_CODE")
+    assert classify_lookup_query("WH-1000XM5") == ("WH-1000XM5", "QR_CODE")
+    qr_val, qr_kind = classify_lookup_query("qr:ZX9900-IT") or ("", "")
+    assert qr_kind == "QR_CODE"
+    assert "ZX9900-IT" in qr_val
+    sanitized_val, sanitized_kind = classify_lookup_query("www.example.com") or ("", "")
+    assert sanitized_kind in ("QR_CODE", "QR_URL")
+    assert "example.com" in sanitized_val
+
+    assert classify_lookup_query("sony_wh-1000xm5_nero") == (
+        "sony wh-1000xm5 nero",
+        "PRODUCT_NAME",
+    )
+    assert classify_lookup_query("capo-20261211-103000") is None
+    assert classify_lookup_query("nuova-cartella") is None
+    assert classify_lookup_query("foto") is None
+
+    # Offline SSRF guard checks
+    assert _is_safe_public_url("http://127.0.0.1") is False
+    assert _is_safe_public_url("http://169.254.169.254/latest/meta-data") is False
+    assert _is_safe_public_url("http://localhost") is False
+    assert _is_safe_public_url("ftp://example.com") is False
+
+    # Folder hint reading (qr.txt and .url)
+    sync = tmp_path / "sync"
+    f1 = sync / "capo-qr"
+    f1.mkdir(parents=True)
+    (f1 / "qr.txt").write_text("  https://example.com/item/123  \n", encoding="utf-8")
+    assert read_folder_hint(sync, "capo-qr") == "https://example.com/item/123"
+
+    f2 = sync / "capo-url"
+    f2.mkdir(parents=True)
+    (f2 / "prodotto.url").write_text(
+        "[InternetShortcut]\nURL=https://example.org/p/999\n",
+        encoding="utf-8",
+    )
+    assert read_folder_hint(sync, "capo-url") == "https://example.org/p/999"
+
+
+def test_upload_url_hint_and_barcode_endpoint(tmp_path: Path, monkeypatch):
+    import vinted_publisher.ai as ai_mod
+    import vinted_publisher.barcode as barcode_mod
+
+    sync = tmp_path / "sync"
+    state_path = tmp_path / "state.json"
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    seen_queries: list[tuple[str, bool]] = []
+
+    def fake_research(query: str, *, allow_generic: bool = False, **_kw):
+        seen_queries.append((query, allow_generic))
+        q_norm, q_kind = barcode_mod.classify_lookup_query(query, allow_generic=allow_generic) or (query, "PRODUCT_NAME")
+        return {
+            "barcode": q_norm if q_kind in ("EAN-13", "EAN-8", "UPC-A", "GTIN-14", "ISBN-10", "ISBN-13") else "",
+            "query": q_norm,
+            "kind": q_kind,
+            "found": True,
+            "product_name": f"Prodotto {q_norm}",
+            "brand": "Sony",
+            "category_hint": "Elettronica",
+            "specs": {},
+            "sources": ["TestSource"],
+            "raw_notes": "Ok",
+            "suggested_price_eur": 120.0,
+        }
+
+    def fake_analyze(*_args, **_kwargs):
+        return ListingData(title="Cuffie Sony WH-1000XM5", description="Test", price=120.0)
+
+    monkeypatch.setattr(barcode_mod, "research_product", fake_research)
+    monkeypatch.setattr(ai_mod, "analyze_and_generate", fake_analyze)
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="", start_watcher=False)
+    client = TestClient(app)
+
+    # Upload with a URL in folder creates clean slug + qr.txt + detected_query metadata
+    raw_url = "https://shop.example.com/product/wh-1000xm5?ref=qr"
+    up = client.post(
+        "/api/upload",
+        data={"folder": raw_url},
+        files=[("files", ("box.jpg", _make_jpeg_bytes(), "image/jpeg"))],
+    )
+    assert up.status_code == 200
+    up_body = up.json()
+    slug = up_body["folder"]
+    assert "://" not in slug
+    assert "?" not in slug
+    assert (sync / slug / "qr.txt").read_text(encoding="utf-8").strip() == raw_url
+    assert up_body["item"]["detected_query"] == raw_url
+    assert up_body["item"]["detected_query_kind"] == "QR_URL"
+
+    # Reject empty and 1-char queries with 400
+    assert client.post(f"/api/items/{slug}/barcode", json={"barcode": ""}).status_code == 400
+    assert client.post(f"/api/items/{slug}/barcode", json={"barcode": "a"}).status_code == 400
+
+    # Accept product name, QR URL, and SKU
+    for idx, q in enumerate(["Sony WH-1000XM5", "https://example.com/p/42", "WH-1000XM5"]):
+        # Wait briefly between background scan jobs if one is running
+        app.state.jobs.wait_idle(timeout=2.0) if hasattr(app.state.jobs, "wait_idle") else None
+        resp = client.post(f"/api/items/{slug}/barcode", json={"barcode": q})
+        assert resp.status_code == 200, f"failed on {q}: {resp.text}"
+        # Let background job finish so next scan isn't blocked by job lock
+        for _ in range(50):
+            if not app.state.jobs.is_running():
+                break
+            import time
+            time.sleep(0.02)
+
+    assert len(seen_queries) == 3
+    assert [q for q, _ in seen_queries] == [
+        "Sony WH-1000XM5",
+        "https://example.com/p/42",
+        "WH-1000XM5",
+    ]
+    assert all(allow for _, allow in seen_queries)
+
+

@@ -20,12 +20,13 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 import uvicorn
 
-from .barcode import extract_barcode
+from .barcode import classify_lookup_query, extract_barcode
 from .jobs import JobBusyError, JobManager
 from .media import (
     HEIF_SUPPORTED,
     draft_screenshot_path,
     ensure_thumbnail,
+    read_folder_hint,
     resolve_folder_photos,
     resolve_photo_path,
     save_uploaded_photos,
@@ -90,7 +91,8 @@ class ScanJobRequest(BaseModel):
 
 
 class BarcodeActionRequest(BaseModel):
-    barcode: str
+    barcode: str | None = None
+    query: str | None = None
     reanalyze: bool = True
     product_type: str | None = None
 
@@ -293,8 +295,17 @@ def create_app(
             processed_at = ""
             barcode_info = None
 
-        detected = extract_barcode((barcode_info or {}).get("barcode") or folder)
-        detected_barcode = detected[0] if detected else None
+        hint = read_folder_hint(sync, folder)
+        stored_query = (barcode_info or {}).get("query") or (barcode_info or {}).get("barcode")
+        detected_bc = extract_barcode((barcode_info or {}).get("barcode") or hint or folder)
+        detected_barcode = detected_bc[0] if detected_bc else None
+
+        if stored_query:
+            det_q = classify_lookup_query(stored_query, allow_generic=True)
+        elif hint:
+            det_q = classify_lookup_query(hint, allow_generic=True)
+        else:
+            det_q = classify_lookup_query(folder, allow_generic=False)
 
         return {
             "folder": folder,
@@ -304,6 +315,8 @@ def create_app(
             "processed_at": processed_at,
             "barcode_info": barcode_info,
             "detected_barcode": detected_barcode,
+            "detected_query": det_q[0] if det_q else None,
+            "detected_query_kind": det_q[1] if det_q else None,
             "photo_count": len(photo_items),
             "photos": photo_items,
             "draft_screenshot_url": shot_url,
@@ -398,6 +411,8 @@ def create_app(
                 if needle in it["folder"].lower()
                 or needle in ((it.get("listing_data") or {}).get("title") or "").lower()
                 or needle in ((it.get("listing_data") or {}).get("brand") or "").lower()
+                or needle in (it.get("detected_query") or "").lower()
+                or needle in ((it.get("barcode_info") or {}).get("product_name") or "").lower()
             ]
         return {"items": items}
 
@@ -639,27 +654,36 @@ def create_app(
             folder = validate_segment(folder)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-        detected = extract_barcode(body.barcode)
-        if not detected:
-            raise HTTPException(status_code=400, detail="Codice a barre non valido (attesi 8-14 cifre o ISBN).")
-        code_str, code_kind = detected
+        raw_input = (body.query or body.barcode or "").strip()
+        classified = classify_lookup_query(raw_input, allow_generic=True)
+        if not classified:
+            raise HTTPException(
+                status_code=400,
+                detail="Inserisci un codice a barre, un contenuto QR/link oppure il nome del prodotto (almeno 2 caratteri).",
+            )
+        query_str, query_kind = classified
         if body.reanalyze:
             try:
                 job = jobs.start_scan(
                     [folder],
-                    barcode_overrides={folder: code_str},
+                    barcode_overrides={folder: query_str},
                     product_type=body.product_type,
                 )
-                return {"barcode": code_str, "kind": code_kind, "job": job}
+                return {"barcode": query_str, "query": query_str, "kind": query_kind, "job": job}
             except JobBusyError as e:
                 raise HTTPException(status_code=409, detail=str(e))
-        # Save barcode reference without regenerating yet
+        # Save lookup reference without regenerating yet
         state = get_state()
         existing = state.get_processed(folder) or {}
         info = dict(existing.get("barcode_info") or {})
-        info.update({"barcode": code_str, "kind": code_kind})
+        info.update({"barcode": query_str, "query": query_str, "kind": query_kind})
         updated = state.update(folder, barcode_info=info)
-        return {"barcode": code_str, "kind": code_kind, "item": _serialize_item(folder, updated, get_sync_dir())}
+        return {
+            "barcode": query_str,
+            "query": query_str,
+            "kind": query_kind,
+            "item": _serialize_item(folder, updated, get_sync_dir()),
+        }
 
     # --- Jobs & SSE ---
 

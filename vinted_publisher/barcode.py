@@ -1,10 +1,14 @@
-"""Deep barcode lookup: EAN/UPC/ISBN detection, public product databases, and Gemini Google Search grounding."""
+"""Deep product lookup: barcodes (EAN/UPC/ISBN/GS1), QR URLs/codes, product names, and Gemini Search grounding."""
 from __future__ import annotations
 
 from datetime import datetime
+import html
+import ipaddress
 import json
 import re
+import socket
 from typing import Any
+from urllib.parse import urljoin, urlparse
 
 from google import genai
 from google.genai import types
@@ -13,9 +17,26 @@ import requests
 HTTP_TIMEOUT = 10
 USER_AGENT = "vinted-publisher/0.3 (+https://github.com/cri5282/vinted-publisher)"
 
+BARCODE_KINDS = {"EAN-13", "EAN-8", "UPC-A", "GTIN-14", "ISBN-13", "ISBN-10", "BARCODE"}
+
+_GENERIC_FOLDER_RE = re.compile(
+    r"^(?:capo-\d{8}-\d{6}(?:-\d+)?|qr-\d{8}-\d{6}(?:-\d+)?|"
+    r"(?:nuova[\s_-]*cartella|new[\s_-]*folder|untitled|senza[\s_-]*titolo|"
+    r"foto|photos|immagini|images|img|dcim|camera|vinted|prodotto|articolo|capo|item|test)(?:[\s_-]*\d+)?)$",
+    re.IGNORECASE,
+)
+
+
+def _gtin14_to_barcode(gtin14: str) -> tuple[str, str]:
+    if gtin14.startswith("0"):
+        gtin13 = gtin14[1:]
+        kind = "ISBN-13" if gtin13.startswith(("978", "979")) else "EAN-13"
+        return gtin13, kind
+    return gtin14, "GTIN-14"
+
 
 def extract_barcode(text: str | None) -> tuple[str, str] | None:
-    """Extract a barcode (EAN-13, EAN-8, UPC-A, GTIN-14, ISBN-10/13) from a folder name or string."""
+    """Extract a barcode (EAN-13, EAN-8, UPC-A, GTIN-14, ISBN-10/13, GS1 AI 01) from a folder name or string."""
     if not text:
         return None
     cleaned = re.sub(r"[\s\-_]+", "", text.strip())
@@ -42,6 +63,14 @@ def extract_barcode(text: str | None) -> tuple[str, str] | None:
             return cleaned, "GTIN-14"
         return cleaned, "BARCODE"
 
+    # GS1 AI (01) / /01/ / _01_ / leading 01 + 14-digit GTIN
+    gs1_sep = re.search(r"(?:^|[\(\/_-])01[\)\/_-]?(\d{14})(?:$|[^\d])", text.strip())
+    if gs1_sep:
+        return _gtin14_to_barcode(gs1_sep.group(1))
+    gs1_compact = re.match(r"^01(\d{14})(?:(?:21|10|17|11|15|30|37).*)?$", cleaned)
+    if gs1_compact and len(cleaned) >= 16:
+        return _gtin14_to_barcode(gs1_compact.group(1))
+
     # Try extracting an embedded 12-13 digit barcode inside a descriptive folder name
     match = re.search(r"(?<!\d)(\d{13}|\d{12})(?!\d)", text)
     if match:
@@ -61,9 +90,77 @@ def _valid_isbn10(code: str) -> bool:
     return total % 11 == 0
 
 
+def classify_lookup_query(text: str | None, *, allow_generic: bool = False) -> tuple[str, str] | None:
+    """Classify a folder name, QR payload, or manual query into (normalized_query, kind)."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+
+    # 1. Classic barcodes (EAN / ISBN / UPC / GTIN / GS1)
+    bc = extract_barcode(raw)
+    if bc:
+        return bc
+
+    # 2. Full QR URL
+    if raw.lower().startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if parsed.netloc and "." in parsed.netloc:
+            return raw, "QR_URL"
+    if raw.lower().startswith("www.") and "/" in raw and " " not in raw:
+        return f"https://{raw}", "QR_URL"
+
+    # 3. Explicit QR / SKU / Model code
+    prefix_match = re.match(r"^(?:qr|qrcode|sku|ref|mpn|asin|cod|mod)[:_\-\s]+(.+)$", raw, flags=re.IGNORECASE)
+    if prefix_match:
+        val = prefix_match.group(1).strip()
+        if len(val) >= 2:
+            return val, "QR_CODE"
+
+    if " " not in raw and re.search(r"(?:^www\.|\.(?:com|it|eu|org|net|co|de|fr|es|uk)[_\-/])", raw, re.IGNORECASE):
+        return raw, "QR_CODE"
+
+    if any(ch in raw for ch in ("=", "{", "|")):
+        return raw[:300], "QR_CODE"
+
+    if (
+        " " not in raw
+        and len(raw) >= 4
+        and re.fullmatch(r"[A-Za-z0-9._/\-]+", raw)
+        and re.search(r"[A-Za-z]", raw)
+        and len(re.findall(r"\d", raw)) >= 2
+    ):
+        is_auto_folder = bool(re.fullmatch(r"(?:capo|qr)-\d{8}-\d{6}(?:-\d+)?", raw, re.IGNORECASE))
+        if is_auto_folder and not allow_generic:
+            return None
+        # Distinguish compact SKU/model codes (WH-1000XM5, DZ5485-612, B09XS7JWHH) from multi-word slugs (sony_wh-1000xm5_nero)
+        tokens = [t for t in re.split(r"[-_]", raw) if t]
+        alpha_words = [t for t in tokens if t.isalpha() and len(t) >= 3]
+        if not is_auto_folder and len(alpha_words) < 2:
+            return raw, "QR_CODE"
+
+    # 4. Product name (either natural text or folder slug)
+    if not allow_generic:
+        if _GENERIC_FOLDER_RE.fullmatch(raw):
+            return None
+        if len(re.sub(r"[^A-Za-z0-9àèéìòùÀÈÉÌÒÙ]", "", raw)) < 3:
+            return None
+    elif len(raw) < 2:
+        return None
+
+    normalized = raw.replace("_", " ")
+    normalized = re.sub(r"(?<=[A-Za-zàèéìòùÀÈÉÌÒÙ])-(?=[A-Za-zàèéìòùÀÈÉÌÒÙ])", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    if len(normalized) < 2:
+        return None
+    if not allow_generic and len(re.sub(r"[^A-Za-z0-9àèéìòùÀÈÉÌÒÙ]", "", normalized)) < 3:
+        return None
+    return normalized, "PRODUCT_NAME"
+
+
 def _empty_report(code: str, kind: str) -> dict[str, Any]:
     return {
         "barcode": code,
+        "query": code,
         "kind": kind,
         "found": False,
         "product_name": "",
@@ -85,6 +182,209 @@ def _add_source(report: dict[str, Any], title: str, url: str):
     if any(s["url"] == url for s in report["sources"]):
         return
     report["sources"].append({"title": title or url, "url": url})
+
+
+def _is_safe_public_url(url: str) -> bool:
+    """Ensure URL targets http(s) on a globally routable public IP (SSRF protection)."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return False
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname or hostname == "localhost" or hostname.endswith((".local", ".internal", ".localhost")):
+        return False
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return bool(ip.is_global and not ip.is_multicast)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return True
+
+
+def _extract_meta(html_text: str, key: str) -> str:
+    patterns = [
+        rf'<meta[^>]+(?:property|name)=["\']{re.escape(key)}["\'][^>]+content=["\']([^"\']+)["\']',
+        rf'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\']{re.escape(key)}["\']',
+    ]
+    for pat in patterns:
+        m = re.search(pat, html_text, re.IGNORECASE)
+        if m:
+            return html.unescape(m.group(1)).strip()
+    return ""
+
+
+def _iter_ld_objects(obj: Any):
+    if isinstance(obj, dict):
+        yield obj
+        if isinstance(obj.get("@graph"), list):
+            for child in obj["@graph"]:
+                yield from _iter_ld_objects(child)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_ld_objects(item)
+
+
+def _lookup_qr_url(url: str, report: dict[str, Any]):
+    """Safely fetch metadata from a public QR URL (following validated public redirects only)."""
+    current = url
+    resp: requests.Response | None = None
+    try:
+        for _ in range(5):
+            if not _is_safe_public_url(current):
+                return
+            r = requests.get(
+                current,
+                headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+                timeout=8,
+                allow_redirects=False,
+                stream=True,
+            )
+            if 300 <= r.status_code < 400 and r.headers.get("location"):
+                next_url = urljoin(current, r.headers["location"])
+                r.close()
+                current = next_url
+                continue
+            resp = r
+            break
+
+        if resp is None:
+            return
+
+        _add_source(report, urlparse(current).netloc or "Link QR", current)
+        if current != url:
+            spec = f"URL destinazione: {current}"
+            if spec not in report["specs"]:
+                report["specs"].append(spec)
+
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if not resp.ok or ("html" not in ctype and "xml" not in ctype and ctype != ""):
+            resp.close()
+            return
+
+        chunks = []
+        total = 0
+        for chunk in resp.iter_content(chunk_size=16384):
+            if not chunk:
+                continue
+            chunks.append(chunk)
+            total += len(chunk)
+            if total >= 512 * 1024:
+                break
+        resp.close()
+        raw_bytes = b"".join(chunks)
+        body = raw_bytes.decode(resp.encoding or "utf-8", errors="ignore")
+
+        extracted_any = False
+        # Parse JSON-LD Product / Book nodes if present
+        for match in re.finditer(
+            r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+            body,
+            re.IGNORECASE | re.DOTALL,
+        ):
+            try:
+                parsed_ld = json.loads(match.group(1).strip())
+            except Exception:
+                continue
+            for node in _iter_ld_objects(parsed_ld):
+                ntype = node.get("@type")
+                types_list = [ntype] if isinstance(ntype, str) else (ntype if isinstance(ntype, list) else [])
+                if not any(t in {"Product", "Book", "IndividualProduct"} for t in types_list):
+                    continue
+                if node.get("name") and not report["product_name"]:
+                    report["product_name"] = html.unescape(str(node["name"])).strip()
+                    extracted_any = True
+                brand_val = node.get("brand")
+                if isinstance(brand_val, dict):
+                    brand_val = brand_val.get("name")
+                if brand_val and not report["brand"]:
+                    report["brand"] = html.unescape(str(brand_val)).strip()
+                    extracted_any = True
+                sku = node.get("mpn") or node.get("sku")
+                if sku and not report["model"]:
+                    report["model"] = str(sku).strip()
+                if node.get("description") and not report["summary"]:
+                    report["summary"] = html.unescape(str(node["description"])).strip()[:600]
+                    extracted_any = True
+                offers = node.get("offers")
+                if isinstance(offers, list) and offers:
+                    offers = offers[0]
+                if isinstance(offers, dict):
+                    if offers.get("priceCurrency") == "EUR" and offers.get("price") and report["retail_price_eur"] is None:
+                        try:
+                            report["retail_price_eur"] = round(float(str(offers["price"]).replace(",", ".")), 2)
+                        except ValueError:
+                            pass
+                gtin = node.get("gtin13") or node.get("gtin") or node.get("gtin12") or node.get("isbn")
+                if gtin:
+                    bc = extract_barcode(str(gtin))
+                    if bc:
+                        report["barcode"] = bc[0]
+                        db_sub = lookup_barcode_databases(bc[0], bc[1])
+                        if db_sub.get("found"):
+                            for k in ("product_name", "brand", "model", "category_hint", "summary"):
+                                if db_sub.get(k) and not report.get(k):
+                                    report[k] = db_sub[k]
+                            if db_sub.get("retail_price_eur") and report["retail_price_eur"] is None:
+                                report["retail_price_eur"] = db_sub["retail_price_eur"]
+                            for s in db_sub.get("specs") or []:
+                                if s not in report["specs"]:
+                                    report["specs"].append(s)
+
+        # OpenGraph / HTML <title> fallback
+        og_title = _extract_meta(body, "og:title")
+        if og_title and not report["product_name"]:
+            report["product_name"] = og_title
+            extracted_any = True
+        if not report["product_name"]:
+            tm = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+            if tm:
+                title_text = re.sub(r"\s+", " ", html.unescape(tm.group(1))).strip()
+                if title_text:
+                    report["product_name"] = title_text[:180]
+                    extracted_any = True
+
+        og_desc = _extract_meta(body, "og:description") or _extract_meta(body, "description")
+        if og_desc and not report["summary"]:
+            report["summary"] = og_desc[:600]
+            extracted_any = True
+
+        og_brand = _extract_meta(body, "product:brand") or _extract_meta(body, "og:brand")
+        if og_brand and not report["brand"]:
+            report["brand"] = og_brand
+
+        p_amt = _extract_meta(body, "product:price:amount")
+        p_cur = _extract_meta(body, "product:price:currency")
+        if p_amt and p_cur.upper() == "EUR" and report["retail_price_eur"] is None:
+            try:
+                report["retail_price_eur"] = round(float(p_amt.replace(",", ".")), 2)
+            except ValueError:
+                pass
+
+        if extracted_any:
+            report["found"] = True
+            report["providers_hit"].append("qr_url_fetch")
+    except Exception:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
 
 
 def _lookup_google_books(code: str, report: dict[str, Any]):
@@ -279,20 +579,34 @@ def _research_with_gemini_search(
     api_key: str,
     model: str,
 ) -> dict[str, Any]:
-    """Use Gemini with Google Search grounding to perform deep web research on a barcode."""
+    """Use Gemini with Google Search grounding to perform deep web research on a barcode, QR, or product name."""
     if not api_key:
         return db_report
 
     client = genai.Client(api_key=api_key)
     known = (
-        f"Dati già trovati nei database barcode: {json.dumps(db_report, ensure_ascii=False)}"
-        if db_report.get("found")
-        else "Nessun dato trovato nei database barcode gratuiti: fai una ricerca approfondita sul web."
+        f"Dati già estratti dai database/link: {json.dumps(db_report, ensure_ascii=False)}"
+        if db_report.get("found") or db_report.get("sources")
+        else "Nessun dato pre-estratto: fai una ricerca approfondita sul web."
     )
-    prompt = f"""Cerca sul web in modo approfondito il codice a barre {kind}: "{code}".
+
+    if kind == "QR_URL":
+        lead = f'Analizza e ricerca sul web il prodotto collegato a questo link / QR code: "{code}".'
+        uncertainty = 'Se il link o il contenuto non identifica alcun prodotto reale, imposta "found": false senza inventare dati.'
+    elif kind == "QR_CODE":
+        lead = f'Cerca sul web in modo approfondito questo codice prodotto / SKU / contenuto QR: "{code}".'
+        uncertainty = 'Se il codice non corrisponde con certezza a nessun prodotto, imposta "found": false senza inventare dati.'
+    elif kind == "PRODUCT_NAME":
+        lead = f'Cerca sul web in modo approfondito questo prodotto: "{code}".'
+        uncertainty = 'Trova modello esatto, marca, specifiche tecniche reali e prezzo di listino tipico in Italia/Europa. Non inventare codici seriali o dati non verificati; imposta "found": false solo se la stringa è incomprensibile o priva di senso.'
+    else:
+        lead = f'Cerca sul web in modo approfondito il codice a barre {kind}: "{code}".'
+        uncertainty = 'Se il codice a barre non corrisponde con certezza a nessun prodotto, imposta "found": false senza inventare dati.'
+
+    prompt = f"""{lead}
 {known}
 
-Obiettivo: identificare esattamente il prodotto venduto in Italia/Europa associato a questo codice a barre.
+Obiettivo: identificare esattamente il prodotto venduto in Italia/Europa associato a questo riferimento.
 Trova:
 - nome completo del prodotto
 - marca / editore
@@ -302,7 +616,7 @@ Trova:
 - 4-8 specifiche tecniche o caratteristiche chiave reali (materiale, dimensioni, compatibilità, autore/pagine se libro, ml se cosmetico, ecc.)
 - breve riassunto fattuale del prodotto (max 400 caratteri, in italiano)
 
-Se il codice a barre non corrisponde con certezza a nessun prodotto, imposta "found": false senza inventare dati.
+{uncertainty}
 Rispondi SOLO con JSON valido (nessun markdown o testo fuori dal JSON):
 {{"found": true, "product_name": "...", "brand": "...", "model": "...", "category_hint": "...", "retail_price_eur": 0.0, "specs": ["..."], "summary": "..."}}"""
 
@@ -318,7 +632,6 @@ Rispondi SOLO con JSON valido (nessun markdown o testo fuori dal JSON):
         raw = (response.text or "").strip()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        # Extract JSON object even if model wraps prose around it
         start = raw.find("{")
         end = raw.rfind("}")
         if start == -1 or end == -1:
@@ -382,13 +695,44 @@ def research_barcode(
     return _research_with_gemini_search(code, kind, db_report, api_key=api_key, model=model)
 
 
+def research_product(
+    raw_input: str,
+    *,
+    api_key: str = "",
+    model: str = "gemini-3.8-flash",
+    allow_generic: bool = False,
+) -> dict[str, Any] | None:
+    """Unified product research from barcode, QR URL/code, SKU/model, or product name."""
+    classified = classify_lookup_query(raw_input, allow_generic=allow_generic)
+    if not classified:
+        return None
+    query, kind = classified
+    if kind in BARCODE_KINDS:
+        report = lookup_barcode_databases(query, kind)
+    elif kind == "QR_URL":
+        report = _empty_report(query, kind)
+        _lookup_qr_url(query, report)
+    else:
+        report = _empty_report(query, kind)
+    return _research_with_gemini_search(query, kind, report, api_key=api_key, model=model)
+
+
 def build_barcode_prompt_block(report: dict[str, Any] | None) -> str:
-    """Format a barcode research report into clean context for Gemini listing generation."""
+    """Format a product/barcode/QR research report into clean context for Gemini listing generation."""
     if not report or not report.get("found"):
         return ""
-    lines = [
-        f"DATI VERIFICATI DAL CODICE A BARRE ({report.get('kind', 'BARCODE')} {report.get('barcode', '')}):",
-    ]
+    query = report.get("query") or report.get("barcode") or ""
+    kind = report.get("kind", "BARCODE")
+    if kind == "QR_URL":
+        header = f"DATI RICAVATI DAL LINK / QR CODE ({query}):"
+    elif kind == "QR_CODE":
+        header = f"DATI RICAVATI DAL CODICE PRODOTTO / QR ({query}):"
+    elif kind == "PRODUCT_NAME":
+        header = f'DATI RICERCA WEB PRODOTTO ("{query}"):'
+    else:
+        header = f"DATI VERIFICATI DAL CODICE A BARRE ({kind} {query}):"
+
+    lines = [header]
     if report.get("product_name"):
         lines.append(f"- Prodotto ufficiale: {report['product_name']}")
     if report.get("brand"):

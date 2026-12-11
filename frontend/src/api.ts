@@ -216,12 +216,12 @@ export const api = {
     folder: string,
     payload: { barcode: string; reanalyze?: boolean; product_type?: string | null },
   ) =>
-    request<{ barcode: string; kind: string; job?: JobRecord; item?: InventoryItem }>(
+    request<{ barcode: string; query?: string; kind: string; job?: JobRecord; item?: InventoryItem }>(
       cfg,
       `/api/items/${encodeURIComponent(folder)}/barcode`,
       {
         method: "POST",
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, query: payload.barcode }),
       },
     ),
   getCurrentJob: (cfg: ServerConfig) => request<JobSnapshot>(cfg, "/api/jobs/current"),

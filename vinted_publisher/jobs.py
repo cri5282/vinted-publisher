@@ -11,7 +11,7 @@ import time
 from typing import Any, Callable
 
 from . import ai, barcode, browser
-from .media import draft_screenshot_path, ordered_photos, resolve_folder_photos
+from .media import draft_screenshot_path, ordered_photos, read_folder_hint, resolve_folder_photos
 from .models import ListingData, StateStore, Status
 from .scanner import scan_directory
 
@@ -260,13 +260,33 @@ class JobManager:
 
             state.reload()
             prev_rec = state.get_processed(folder) or {}
-            prev_barcode = (prev_rec.get("barcode_info") or {}).get("barcode")
-            candidate_code = overrides.get(folder) or prev_barcode or folder
-            detected = barcode.extract_barcode(candidate_code)
-            barcode_info = prev_rec.get("barcode_info")
+            prev_info = prev_rec.get("barcode_info") or {}
+            prev_query = prev_info.get("query") or prev_info.get("barcode")
+            folder_hint = read_folder_hint(sync_dir, folder)
+            if overrides.get(folder):
+                candidate_raw, is_explicit = overrides[folder], True
+            elif prev_query:
+                candidate_raw, is_explicit = prev_query, True
+            elif folder_hint:
+                candidate_raw, is_explicit = folder_hint, True
+            else:
+                candidate_raw, is_explicit = folder, False
 
-            if detected:
-                code_str, code_kind = detected
+            classified = barcode.classify_lookup_query(candidate_raw, allow_generic=is_explicit)
+            barcode_info = prev_rec.get("barcode_info")
+            query_str = classified[0] if classified else None
+            query_kind = classified[1] if classified else None
+
+            if classified and query_str and query_kind:
+                if query_kind == "QR_URL":
+                    stage_msg = "Analisi link QR e ricerca web..."
+                elif query_kind == "QR_CODE":
+                    stage_msg = f"Ricerca codice / QR {query_str}..."
+                elif query_kind == "PRODUCT_NAME":
+                    stage_msg = f'Ricerca web prodotto "{query_str}"...'
+                else:
+                    stage_msg = f"Ricerca approfondita {query_kind} {query_str}..."
+
                 self._emit(
                     "scan_item",
                     index=idx,
@@ -274,14 +294,17 @@ class JobManager:
                     folder=folder,
                     state="work",
                     stage="barcode",
-                    barcode=code_str,
-                    message=f"Ricerca approfondita {code_kind} {code_str}...",
+                    barcode=query_str,
+                    query=query_str,
+                    query_kind=query_kind,
+                    message=stage_msg,
                 )
                 try:
-                    barcode_info = barcode.research_barcode(
-                        code_str,
+                    barcode_info = barcode.research_product(
+                        query_str,
                         api_key=api_key,
                         model=model_name,
+                        allow_generic=True,
                     )
                 except Exception:
                     pass
@@ -298,7 +321,9 @@ class JobManager:
                 folder=folder,
                 state="work",
                 stage="ai",
-                barcode=detected[0] if detected else None,
+                barcode=query_str,
+                query=query_str,
+                query_kind=query_kind,
                 message=f"Generazione bozza AI da {len(photos)} foto{found_label}...",
             )
             try:
@@ -323,7 +348,9 @@ class JobManager:
                     title=listing.title,
                     price=listing.price,
                     product_type=listing.product_type,
-                    barcode=barcode_info.get("barcode") if barcode_info else None,
+                    barcode=(barcode_info.get("barcode") if barcode_info else None) or query_str,
+                    query=(barcode_info.get("query") if barcode_info else None) or query_str,
+                    query_kind=(barcode_info.get("kind") if barcode_info else None) or query_kind,
                     barcode_found=bool(barcode_info and barcode_info.get("found")),
                     message="Bozza pronta per revisione",
                 )

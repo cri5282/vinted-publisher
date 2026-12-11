@@ -49,7 +49,7 @@ def analyze_and_generate(
 
     sections = [
         "Sei un assistente che prepara bozze di inserzioni per Vinted.it.",
-        "Analizza con attenzione le foto del prodotto e tutti i dati verificati dal codice a barre (se presenti), poi genera un'inserzione completa, onesta e pronta per essere rivista dall'utente.",
+        "Analizza con attenzione le foto del prodotto e tutti i dati ricavati da codice a barre, QR o ricerca web del prodotto (se presenti), poi genera un'inserzione completa, onesta e pronta per essere rivista dall'utente.",
         "",
         "PATTERN E REGOLE CONFIGURATE DALL'UTENTE (priorità alta):",
         template_block,
@@ -67,13 +67,13 @@ def analyze_and_generate(
             "- title: conciso (max 80 caratteri), con marca e parole chiave rilevanti per la ricerca su Vinted",
             "- description: segui rigorosamente il PATTERN BASE, le regole per STATO/CONDIZIONE e il pattern del TIPO DI PRODOTTO",
             "- category_path: percorso categorie di Vinted.it (es. [\"Donna\", \"Maglieria\", \"Maglioni\"] oppure [\"Intrattenimento\", \"Libri\", \"Narrativa\"])",
-            "- brand: marca o editore (dai dati codice a barre o loghi/etichette nelle foto), altrimenti \"\"",
-            "- size: taglia o formato rilevato dalle foto/etichette/barcode, altrimenti \"\"",
+            "- brand: marca o editore (dai dati di codice a barre, QR o ricerca web del prodotto, oppure da loghi/etichette nelle foto), altrimenti \"\"",
+            "- size: taglia o formato rilevato dalle foto/etichette/dati del prodotto, altrimenti \"\"",
             "- condition: stima dalle foto — ESATTAMENTE una tra: \"Nuovo con cartellino\", \"Nuovo senza cartellino\", \"Ottime condizioni\", \"Buone condizioni\", \"Discrete condizioni\"",
             "- color: colore principale",
             "- material: se visibile/deducibile (o \"\" per libri/digitale)",
             "- gender: \"Uomo\", \"Donna\", \"Unisex\", \"Bambino/a\" (oppure \"\" se non applicabile come libri/casa/tech)",
-            "- price: suggerisci in EUR basandoti su prezzo di listino (se presente nel report barcode), stato reale, marca e prezzi degli esempi",
+            "- price: suggerisci in EUR basandoti su prezzo di listino (se presente nella ricerca), stato reale, marca e prezzi degli esempi",
             "- product_type: l'id del tipo di prodotto scelto tra quelli configurati (es. \"abbigliamento\", \"libri\", \"elettronica\", \"giochi\", \"cosmetica\", \"generico\")",
             "- photo_order: indici (0-based) di TUTTE le foto ordinate per qualità (migliore prima, sarà la copertina)",
             "",
@@ -90,7 +90,7 @@ def analyze_and_generate(
         parts.append(types.Part.from_bytes(data=compatible.read_bytes(), mime_type=_mime(compatible)))
     parts.append(
         types.Part.from_text(
-            text="Analizza queste foto (e i dati del codice a barre se forniti) e genera la bozza completa per Vinted."
+            text="Analizza queste foto (e i dati da codice a barre, QR o ricerca web se forniti) e genera la bozza completa per Vinted."
         )
     )
 

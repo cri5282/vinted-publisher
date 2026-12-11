@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable
 
 from .jobs import JobBusyError, JobManager
-from .media import IMAGE_EXTS
+from .media import HINT_EXTS, IMAGE_EXTS
 from .models import StateStore
 
 
@@ -33,8 +33,14 @@ def _folder_signature(folder_path: Path) -> tuple[int, float]:
         for entry in folder_path.iterdir():
             if not entry.is_file() or entry.name.startswith("."):
                 continue
-            if entry.suffix.lower() in IMAGE_EXTS:
+            suf = entry.suffix.lower()
+            if suf in IMAGE_EXTS:
                 count += 1
+                try:
+                    latest = max(latest, entry.stat().st_mtime)
+                except OSError:
+                    pass
+            elif suf in HINT_EXTS:
                 try:
                     latest = max(latest, entry.stat().st_mtime)
                 except OSError:

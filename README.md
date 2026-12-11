@@ -69,17 +69,24 @@ vinted web                      # avvia server API + web UI
 
 ## Struttura cartella sync
 
+Ogni sottocartella dentro `~/Sync/Vinted/` rappresenta un prodotto e può chiamarsi:
+- col **codice a barre** (EAN-13, ISBN, UPC, GS1), es. `8001234567890/`
+- direttamente col **nome del prodotto**, es. `Sony WH-1000XM5 nero/`
+- con un **codice modello/SKU o testo QR**, es. `DZ5485-612/` (per link QR completi con `https://...` puoi mettere un file `qr.txt` dentro la cartella con l'URL dentro)
+
 ```
 ~/Sync/Vinted/
-├── nike-hoodie/        # ogni cartella = un prodotto
+├── 8001234567890/          # barcode EAN/ISBN
 │   ├── img1.jpg
-│   ├── img2.jpg
-│   └── img3.jpg
-├── levis-jeans/
+│   └── img2.jpg
+├── Sony WH-1000XM5 nero/   # nome prodotto diretto
+│   └── foto.jpg
+├── nike-dunk/              # cartella con link QR in qr.txt
+│   ├── qr.txt
 │   └── foto.jpg
 ```
 
-Se non ci sono sottocartelle, ogni immagine nella root viene trattata come un prodotto singolo. Le foto caricate dalla Web App vengono salvate automaticamente come nuove sottocartelle in `SYNC_DIR` (con conversione automatica HEIC → JPEG).
+Se non ci sono sottocartelle, ogni immagine nella root viene trattata come un prodotto singolo. Le foto caricate dalla Web App vengono salvate automaticamente come nuove sottocartelle in `SYNC_DIR` (con conversione automatica HEIC → JPEG e salvataggio automatico di `qr.txt` se inserisci un link).
 
 ## Configurazione (.env)
 
