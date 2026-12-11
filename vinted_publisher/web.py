@@ -47,6 +47,14 @@ from .models import ListingData, StateStore, Status
 from .remote_login import RemoteLoginManager
 from .scanner import scan_directory
 from .templates import DEFAULT_TEMPLATES
+from .trash import (
+    delete_from_trash,
+    empty_trash,
+    list_trash,
+    move_to_trash,
+    resolve_trash_photo,
+    restore_from_trash,
+)
 from .watcher import SyncWatcher
 
 load_dotenv()
@@ -373,6 +381,31 @@ def create_app(
             "photos": photos,
         }
 
+    def _serialize_trash(sync: Path) -> dict[str, Any]:
+        entries = list_trash(sync)
+        photos = []
+        for idx, e in enumerate(entries):
+            fn = e["filename"]
+            res_id = f"trash:{fn}"
+            mq = _media_query(res_id)
+            q_full = f"?{mq}" if mq else ""
+            q_thumb = f"?thumb=1&{mq}" if mq else "?thumb=1"
+            photos.append(
+                {
+                    "index": idx,
+                    "filename": fn,
+                    "original_name": e["original_name"],
+                    "origin_folder": e["origin_folder"],
+                    "trashed_at": e["trashed_at"],
+                    "url": f"/api/media/trash/{fn}{q_full}",
+                    "thumb_url": f"/api/media/trash/{fn}{q_thumb}",
+                }
+            )
+        return {
+            "count": len(photos),
+            "photos": photos,
+        }
+
     def _collect_all_items() -> list[dict[str, Any]]:
         sync = get_sync_dir()
         state = get_state()
@@ -425,13 +458,14 @@ def create_app(
         state = get_state()
         style_meta = state.get_style_meta()
         snap = jobs.snapshot()
+        sync = get_sync_dir()
         return {
             "counts": counts,
             "config": {
                 "domain": get_domain(),
                 "default_mode": os.getenv("DEFAULT_MODE", "draft"),
-                "sync_dir": str(get_sync_dir()),
-                "sync_dir_exists": get_sync_dir().exists(),
+                "sync_dir": str(sync),
+                "sync_dir_exists": sync.exists(),
                 "style_sample_size": get_style_limit(),
                 "gemini_configured": bool(get_api_key()),
                 "display": os.getenv("DISPLAY") or None,
@@ -442,7 +476,8 @@ def create_app(
                 "fetched_at": style_meta["fetched_at"],
             },
             "watcher": watcher.status(),
-            "inbox": _serialize_inbox(get_sync_dir()),
+            "inbox": _serialize_inbox(sync),
+            "trash": _serialize_trash(sync),
             "job": snap["job"],
             "last_session": snap["last_session"],
             "remote_login": remote_login.status(),
@@ -643,8 +678,52 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e))
         if not target or not target.exists():
             raise HTTPException(status_code=404, detail="Foto in coda non trovata.")
-        target.unlink()
-        return {"deleted": True, "inbox": _serialize_inbox(sync)}
+        entry = move_to_trash(sync, target, origin_folder=None)
+        return {
+            "deleted": True,
+            "trashed": True,
+            "entry": entry,
+            "inbox": _serialize_inbox(sync),
+            "trash": _serialize_trash(sync),
+        }
+
+    # --- Soft-Delete Photo Trash (SYNC_DIR/.trash) ---
+
+    @app.get("/api/trash", dependencies=[Depends(require_auth)])
+    def get_trash():
+        return _serialize_trash(get_sync_dir())
+
+    @app.post("/api/trash/{filename}/restore", dependencies=[Depends(require_auth)])
+    def restore_trash_photo(filename: str):
+        sync = get_sync_dir()
+        try:
+            res = restore_from_trash(sync, filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        return {
+            "restored": res,
+            "inbox": _serialize_inbox(sync),
+            "trash": _serialize_trash(sync),
+        }
+
+    @app.delete("/api/trash/{filename}", dependencies=[Depends(require_auth)])
+    def permanently_delete_trash_photo(filename: str):
+        sync = get_sync_dir()
+        try:
+            ok = delete_from_trash(sync, filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if not ok:
+            raise HTTPException(status_code=404, detail="Foto nel cestino non trovata.")
+        return {"deleted": True, "trash": _serialize_trash(sync)}
+
+    @app.post("/api/trash/empty", dependencies=[Depends(require_auth)])
+    def trigger_empty_trash():
+        sync = get_sync_dir()
+        deleted_count = empty_trash(sync)
+        return {"deleted_count": deleted_count, "trash": _serialize_trash(sync)}
 
     @app.post("/api/items/{folder}/photos", dependencies=[Depends(require_auth)])
     async def add_photos(folder: str, files: list[UploadFile] = File(...)):
@@ -677,7 +756,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Foto non trovata.")
         old_photos = resolve_folder_photos(sync, folder)
         removed_idx = next((i for i, p in enumerate(old_photos) if p.name == filename), None)
-        target.unlink()
+        move_to_trash(sync, target, origin_folder=folder)
 
         # Re-index photo_order if present
         state = get_state()
@@ -692,9 +771,37 @@ def create_app(
                     new_order.append(idx - 1 if idx > removed_idx else idx)
                 ld.photo_order = new_order
                 state.update(folder, listing_data=ld)
-        return {"deleted": True, "item": _serialize_item(folder, state.get_processed(folder), sync)}
+        return {
+            "deleted": True,
+            "trashed": True,
+            "item": _serialize_item(folder, state.get_processed(folder), sync),
+            "trash": _serialize_trash(sync),
+        }
 
     # --- Protected Media Endpoints ---
+
+    @app.get("/api/media/trash/{filename}")
+    def serve_trash_photo(
+        request: Request,
+        filename: str,
+        thumb: bool = Query(default=False),
+        mt: str | None = Query(default=None),
+    ):
+        try:
+            filename = validate_segment(filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        require_media_auth(request, f"trash:{filename}", mt)
+        path = resolve_trash_photo(get_sync_dir(), filename)
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="Foto nel cestino non trovata.")
+        if thumb:
+            try:
+                tpath = ensure_thumbnail(path, "__trash__")
+                return FileResponse(tpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=120"})
+            except Exception:
+                pass
+        return FileResponse(path, headers={"Cache-Control": "private, max-age=120"})
 
     @app.get("/api/media/inbox/{filename}")
     def serve_inbox_photo(

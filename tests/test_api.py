@@ -613,5 +613,66 @@ def test_flat_inbox_barcode_dark_separator_and_low_token_pipeline(tmp_path: Path
     assert flush_r.json()["inbox"]["waiting_count"] == 0
 
 
+def test_photo_trash_soft_delete_restore_and_empty(tmp_path: Path):
+    sync = tmp_path / "sync"
+    sync.mkdir(parents=True)
+    state_path = tmp_path / "state.json"
+
+    # 1 photo in flat inbox + 2 photos in an item folder
+    (sync / "coda_1.jpg").write_bytes(_make_patterned_jpeg(1))
+    item_dir = sync / "maglia-verde"
+    item_dir.mkdir()
+    (item_dir / "front.jpg").write_bytes(_make_patterned_jpeg(2))
+    (item_dir / "back.jpg").write_bytes(_make_patterned_jpeg(3))
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    # X on inbox photo moves it to .trash (soft-delete)
+    r1 = client.delete("/api/inbox/coda_1.jpg", headers=hdr)
+    assert r1.status_code == 200
+    assert r1.json()["trashed"] is True
+    assert not (sync / "coda_1.jpg").exists()
+    assert (sync / ".trash" / "coda_1.jpg").exists()
+
+    # Trash on item photo moves it to .trash recording origin_folder
+    r2 = client.delete("/api/items/maglia-verde/photos/back.jpg", headers=hdr)
+    assert r2.status_code == 200
+    assert r2.json()["trashed"] is True
+    assert not (item_dir / "back.jpg").exists()
+    assert (sync / ".trash" / "back.jpg").exists()
+
+    # Overview exposes both trashed photos with working signed thumbnail URLs
+    ov = client.get("/api/overview", headers=hdr).json()
+    assert ov["trash"]["count"] == 2
+    assert ov["inbox"]["waiting_count"] == 0
+    thumb_url = ov["trash"]["photos"][0]["thumb_url"]
+    assert client.get(thumb_url).status_code == 200
+
+    # Restore item photo -> goes back into maglia-verde/
+    res_item = client.post("/api/trash/back.jpg/restore", headers=hdr)
+    assert res_item.status_code == 200
+    assert res_item.json()["restored"]["restored_to"] == "maglia-verde"
+    assert (item_dir / "back.jpg").exists()
+    assert res_item.json()["trash"]["count"] == 1
+
+    # Restore inbox photo -> goes back into sync root queue
+    res_inbox = client.post("/api/trash/coda_1.jpg/restore", headers=hdr)
+    assert res_inbox.status_code == 200
+    assert res_inbox.json()["restored"]["restored_to"] is None
+    assert (sync / "coda_1.jpg").exists()
+    assert res_inbox.json()["trash"]["count"] == 0
+
+    # Trash again and empty trash permanently
+    assert client.delete("/api/inbox/coda_1.jpg", headers=hdr).status_code == 200
+    emp = client.post("/api/trash/empty", headers=hdr)
+    assert emp.status_code == 200
+    assert emp.json()["deleted_count"] == 1
+    assert emp.json()["trash"]["count"] == 0
+    assert not (sync / ".trash").exists()
+
+
+
 
 

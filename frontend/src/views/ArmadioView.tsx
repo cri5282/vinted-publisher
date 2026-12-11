@@ -10,11 +10,13 @@ import {
   Play,
   QrCode,
   RefreshCw,
+  RotateCcw,
   ScanBarcode,
   Search,
   Sparkles,
   Square,
   Tag,
+  Trash2,
   X,
   ZoomIn,
 } from "lucide-react";
@@ -48,6 +50,10 @@ interface ArmadioViewProps {
   onFlushInbox: (name?: string, filenames?: string[]) => Promise<void>;
   onDeleteInboxPhoto: (filename: string) => Promise<void>;
   onToggleWatcher: (enabled: boolean) => Promise<void>;
+  onRestoreTrashPhoto: (filename: string) => Promise<void>;
+  onDeleteTrashPhoto: (filename: string) => Promise<void>;
+  onEmptyTrash: () => Promise<void>;
+  onNotify?: (msg: string, tone?: "ok" | "err") => void;
 }
 
 const FILTERS: { key: "all" | ItemStatus; label: string }[] = [
@@ -86,6 +92,10 @@ export function ArmadioView({
   onFlushInbox,
   onDeleteInboxPhoto,
   onToggleWatcher,
+  onRestoreTrashPhoto,
+  onDeleteTrashPhoto,
+  onEmptyTrash,
+  onNotify,
 }: ArmadioViewProps) {
   const [filter, setFilter] = useState<"all" | ItemStatus>("all");
   const [labelFilter, setLabelFilter] = useState<"all" | "labeled" | "unlabeled">("all");
@@ -94,6 +104,10 @@ export function ArmadioView({
   const [selectedInbox, setSelectedInbox] = useState<string[]>([]);
   const [inboxBusy, setInboxBusy] = useState(false);
   const [inboxLightboxIdx, setInboxLightboxIdx] = useState<number | null>(null);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [trashBusy, setTrashBusy] = useState(false);
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [trashLightboxIdx, setTrashLightboxIdx] = useState<number | null>(null);
 
   const isScanning = job?.status === "running" && job.kind === "scan";
   const anyRunning = job?.status === "running";
@@ -161,6 +175,8 @@ export function ArmadioView({
   const newCount = counts["new"] || 0;
   const watcher = overview?.watcher;
   const inbox = overview?.inbox;
+  const trash = overview?.trash;
+  const trashCount = trash?.count || 0;
 
   return (
     <div className="space-y-6">
@@ -201,7 +217,7 @@ export function ArmadioView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button type="button" className="btn btn-primary btn-sm sm:px-[18px] sm:py-[10px] sm:text-[0.9375rem]" onClick={onOpenUpload}>
             <Camera size={15} strokeWidth={1.75} />
             Carica foto
@@ -215,6 +231,25 @@ export function ArmadioView({
             <Sparkles size={15} strokeWidth={1.75} />
             Analizza{newCount > 0 ? ` (${newCount})` : ""}
           </button>
+          {(trashCount > 0 || trashOpen) && (
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              style={
+                trashOpen
+                  ? { borderColor: "var(--err)", color: "var(--err)", background: "var(--err-soft)" }
+                  : undefined
+              }
+              onClick={() => {
+                setTrashOpen((v) => !v);
+                setConfirmEmpty(false);
+              }}
+            >
+              <Trash2 size={14} strokeWidth={1.75} />
+              Cestino
+              {trashCount > 0 && <span className="tabular-nums">({trashCount})</span>}
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-subtle px-2.5 py-2"
@@ -378,8 +413,8 @@ export function ArmadioView({
                     </button>
                     <button
                       type="button"
-                      aria-label={`Rimuovi ${p.filename}`}
-                      title="Elimina foto dalla coda"
+                      aria-label={`Sposta ${p.filename} nel cestino`}
+                      title="Sposta nel cestino"
                       disabled={inboxBusy}
                       onClick={async (e) => {
                         e.stopPropagation();
@@ -442,6 +477,174 @@ export function ArmadioView({
           </section>
         );
       })()}
+
+      {/* Sezione Cestino (SYNC_DIR/.trash) */}
+      {trashOpen && (
+        <section
+          className="paper-card p-4 space-y-3"
+          style={confirmEmpty ? { borderColor: "var(--err)" } : undefined}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <Trash2 size={16} strokeWidth={1.75} style={{ color: "var(--err)" }} />
+                <h2 className="font-display text-sm font-bold">
+                  Cestino ({trashCount} {trashCount === 1 ? "foto" : "foto"})
+                </h2>
+              </div>
+              <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                Le foto nel cestino restano al sicuro finché non lo svuoti.{" "}
+                <strong>Svuotando il cestino vengono eliminate definitivamente anche dal telefono</strong> (via Syncthing).
+              </p>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {trashCount > 0 &&
+                (!confirmEmpty ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={trashBusy}
+                    style={{
+                      background: "var(--err-soft)",
+                      color: "var(--err)",
+                      border: "1px solid var(--err)",
+                    }}
+                    onClick={() => setConfirmEmpty(true)}
+                  >
+                    <Trash2 size={13} strokeWidth={1.75} />
+                    Svuota cestino
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={trashBusy}
+                      onClick={() => setConfirmEmpty(false)}
+                    >
+                      Annulla
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={trashBusy}
+                      style={{ background: "var(--err)", color: "#ffffff" }}
+                      onClick={async () => {
+                        setTrashBusy(true);
+                        try {
+                          await onEmptyTrash();
+                          setConfirmEmpty(false);
+                          setTrashOpen(false);
+                        } finally {
+                          setTrashBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={13} strokeWidth={1.75} />
+                      Conferma elimina ({trashCount})
+                    </button>
+                  </>
+                ))}
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                aria-label="Chiudi cestino"
+                onClick={() => {
+                  setTrashOpen(false);
+                  setConfirmEmpty(false);
+                }}
+              >
+                <X size={14} strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          {!trash || trash.photos.length === 0 ? (
+            <p className="py-4 text-center text-xs" style={{ color: "var(--muted)" }}>
+              Il cestino è vuoto.
+            </p>
+          ) : (
+            <div className="grid grid-cols-3 gap-2.5 sm:grid-cols-5 md:grid-cols-6">
+              {trash.photos.map((p) => (
+                <div
+                  key={p.filename}
+                  className="overflow-hidden rounded-lg border"
+                  style={{ borderColor: "var(--line)", background: "var(--tag)" }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => setTrashLightboxIdx(p.index)}
+                    aria-label={`Anteprima ${p.original_name}`}
+                    className="relative block aspect-[4/5] w-full cursor-zoom-in overflow-hidden"
+                    style={{ background: "var(--surface)" }}
+                  >
+                    <img
+                      src={resolveMediaUrl(config, p.thumb_url)}
+                      alt={p.original_name}
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
+                    <span
+                      className="pointer-events-none absolute bottom-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/60 text-white"
+                      aria-hidden="true"
+                    >
+                      <ZoomIn size={12} strokeWidth={2} />
+                    </span>
+                  </button>
+                  <div className="space-y-1 p-1.5">
+                    <p
+                      className="truncate text-[10px]"
+                      style={{ color: "var(--muted)" }}
+                      title={p.origin_folder ? `Da ${p.origin_folder}` : "Dalla coda"}
+                    >
+                      {p.origin_folder ? p.origin_folder : "Dalla coda"}
+                    </p>
+                    <div className="flex items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        disabled={trashBusy}
+                        title="Ripristina foto"
+                        onClick={async () => {
+                          setTrashBusy(true);
+                          try {
+                            await onRestoreTrashPhoto(p.filename);
+                          } finally {
+                            setTrashBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-bold hover:opacity-80 disabled:opacity-40"
+                        style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+                      >
+                        <RotateCcw size={11} strokeWidth={2} />
+                        Ripristina
+                      </button>
+                      <button
+                        type="button"
+                        disabled={trashBusy}
+                        title="Elimina definitivamente (anche dal telefono)"
+                        aria-label={`Elimina definitivamente ${p.original_name}`}
+                        onClick={async () => {
+                          setTrashBusy(true);
+                          try {
+                            await onDeleteTrashPhoto(p.filename);
+                          } finally {
+                            setTrashBusy(false);
+                          }
+                        }}
+                        className="rounded p-1 hover:opacity-80 disabled:opacity-40"
+                        style={{ color: "var(--err)" }}
+                      >
+                        <Trash2 size={13} strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Search + Filter Strip */}
       <div className="space-y-2.5">
@@ -698,6 +901,20 @@ export function ArmadioView({
         }))}
         index={inboxLightboxIdx}
         onIndexChange={setInboxLightboxIdx}
+        onNotify={onNotify}
+      />
+
+      <PhotoLightbox
+        config={config}
+        photos={(trash?.photos ?? []).map((p) => ({
+          url: p.url,
+          thumb_url: p.thumb_url,
+          filename: p.original_name || p.filename,
+          caption: p.origin_folder ? `Cestino · da ${p.origin_folder}` : `Cestino · ${p.original_name}`,
+        }))}
+        index={trashLightboxIdx}
+        onIndexChange={setTrashLightboxIdx}
+        onNotify={onNotify}
       />
     </div>
   );

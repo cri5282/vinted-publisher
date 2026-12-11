@@ -60,6 +60,17 @@ export interface InboxStatus {
   photos: PhotoItem[];
 }
 
+export interface TrashPhoto extends PhotoItem {
+  original_name: string;
+  origin_folder: string | null;
+  trashed_at: string;
+}
+
+export interface TrashStatus {
+  count: number;
+  photos: TrashPhoto[];
+}
+
 export interface InventoryItem {
   folder: string;
   status: ItemStatus;
@@ -209,6 +220,7 @@ export interface OverviewResponse {
   };
   watcher?: WatcherStatus;
   inbox?: InboxStatus;
+  trash?: TrashStatus;
   job: JobRecord | null;
   last_session: SessionInfo | null;
   remote_login: RemoteLoginStatus;

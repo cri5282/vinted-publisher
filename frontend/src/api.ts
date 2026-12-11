@@ -267,9 +267,21 @@ export const api = {
       }),
     }),
   deleteInboxPhoto: (cfg: ServerConfig, filename: string) =>
-    request<{ deleted: boolean }>(cfg, `/api/inbox/${encodeURIComponent(filename)}`, {
+    request<{ deleted: boolean; trashed?: boolean }>(cfg, `/api/inbox/${encodeURIComponent(filename)}`, {
       method: "DELETE",
     }),
+  restoreTrashPhoto: (cfg: ServerConfig, filename: string) =>
+    request<{ restored: { filename: string; restored_to: string | null } }>(
+      cfg,
+      `/api/trash/${encodeURIComponent(filename)}/restore`,
+      { method: "POST" },
+    ),
+  deleteTrashPhoto: (cfg: ServerConfig, filename: string) =>
+    request<{ deleted: boolean }>(cfg, `/api/trash/${encodeURIComponent(filename)}`, {
+      method: "DELETE",
+    }),
+  emptyTrash: (cfg: ServerConfig) =>
+    request<{ deleted_count: number }>(cfg, "/api/trash/empty", { method: "POST" }),
   researchBarcode: (
     cfg: ServerConfig,
     folder: string,

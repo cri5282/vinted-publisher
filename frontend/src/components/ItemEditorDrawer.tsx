@@ -456,7 +456,8 @@ export function ItemEditorDrawer({
                           <button
                             type="button"
                             onClick={() => handleDeletePhoto(photo.filename)}
-                            aria-label="Elimina foto"
+                            title="Sposta nel cestino"
+                            aria-label="Sposta nel cestino"
                             className="rounded p-1"
                             style={{ color: "var(--err)" }}
                           >

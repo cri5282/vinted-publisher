@@ -260,9 +260,48 @@ export function App() {
   async function handleDeleteInboxPhoto(filename: string) {
     try {
       await api.deleteInboxPhoto(config, filename);
+      notify("Foto spostata nel cestino.");
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile spostare la foto nel cestino.", "err");
+    }
+  }
+
+  async function handleRestoreTrashPhoto(filename: string) {
+    try {
+      const res = await api.restoreTrashPhoto(config, filename);
+      notify(
+        res.restored.restored_to
+          ? `Foto ripristinata in "${res.restored.restored_to}".`
+          : "Foto ripristinata nella coda.",
+      );
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile ripristinare la foto.", "err");
+    }
+  }
+
+  async function handleDeleteTrashPhoto(filename: string) {
+    try {
+      await api.deleteTrashPhoto(config, filename);
+      notify("Foto eliminata definitivamente.");
       await refreshAll();
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "Impossibile eliminare la foto.", "err");
+    }
+  }
+
+  async function handleEmptyTrash() {
+    try {
+      const res = await api.emptyTrash(config);
+      notify(
+        res.deleted_count === 1
+          ? "Cestino svuotato: 1 foto eliminata definitivamente."
+          : `Cestino svuotato: ${res.deleted_count} foto eliminate definitivamente.`,
+      );
+      await refreshAll();
+    } catch (e) {
+      notify(e instanceof ApiError ? e.message : "Impossibile svuotare il cestino.", "err");
     }
   }
 
@@ -515,6 +554,10 @@ export function App() {
               onFlushInbox={handleFlushInbox}
               onDeleteInboxPhoto={handleDeleteInboxPhoto}
               onToggleWatcher={handleToggleWatcher}
+              onRestoreTrashPhoto={handleRestoreTrashPhoto}
+              onDeleteTrashPhoto={handleDeleteTrashPhoto}
+              onEmptyTrash={handleEmptyTrash}
+              onNotify={notify}
             />
           )}
 
