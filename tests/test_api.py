@@ -673,6 +673,56 @@ def test_photo_trash_soft_delete_restore_and_empty(tmp_path: Path):
     assert not (sync / ".trash").exists()
 
 
+def test_barcode_strict_priority_over_qr_and_lot_strings(tmp_path: Path):
+    import zxingcpp
+    from vinted_publisher.barcode import extract_barcode
+    from vinted_publisher.inbox import detect_best_code_in_photos, detect_codes_in_image
+
+    # Timestamp/lot QR string must NOT falsely extract as UPC-A
+    assert extract_barcode("C-202510241003-186354") is None
+    # Valid embedded EAN-13 with valid check digit still works
+    assert extract_barcode("profumo-6298042001725") == ("6298042001725", "EAN-13")
+
+    # Single photo containing BOTH a QR code (lot/URL) AND a 1D EAN-13 barcode -> 1D EAN-13 wins
+    qr_bc = zxingcpp.create_barcode("https://shop.example.com/item/42", zxingcpp.BarcodeFormat.QRCode)
+    ean_bc = zxingcpp.create_barcode("6298042001725", zxingcpp.BarcodeFormat.EAN13)
+    qr_img = Image.fromarray(qr_bc.to_image(scale=4)).convert("RGB")
+    ean_img = Image.fromarray(ean_bc.to_image(scale=4)).convert("RGB")
+
+    combo = Image.new("RGB", (max(qr_img.width, ean_img.width) + 120, qr_img.height + ean_img.height + 160), (255, 255, 255))
+    combo.paste(qr_img, (60, 40))
+    combo.paste(ean_img, (60, qr_img.height + 100))
+    combo_path = tmp_path / "combo.jpg"
+    combo.save(combo_path, format="JPEG", quality=92)
+
+    found = detect_codes_in_image(combo_path)
+    assert len(found) >= 2
+    assert found[0]["query"] == "6298042001725"
+    assert found[0]["kind"] == "EAN-13"
+    assert found[0]["is_linear"] is True
+    assert found[0]["priority"] < found[1]["priority"]
+
+    # Multi-photo: photo 1 has EAN-13, photo 2 (last) has QR -> EAN-13 still wins!
+    p1 = tmp_path / "01_ean.jpg"
+    p1.write_bytes(_make_ean13_jpeg("6298042001725"))
+    p2 = tmp_path / "02_qr.jpg"
+    qr_only = Image.new("RGB", (qr_img.width + 80, qr_img.height + 80), (255, 255, 255))
+    qr_only.paste(qr_img, (40, 40))
+    qr_only.save(p2, format="JPEG", quality=92)
+
+    best = detect_best_code_in_photos([p1, p2])
+    assert best is not None
+    assert best["query"] == "6298042001725"
+    assert best["kind"] == "EAN-13"
+
+    # When ONLY a QR code exists (no barcode), QR is cleanly returned
+    best_qr = detect_best_code_in_photos([p2])
+    assert best_qr is not None
+    assert best_qr["kind"] == "QR_URL"
+    assert "shop.example.com/item/42" in best_qr["query"]
+
+
+
 
 
 

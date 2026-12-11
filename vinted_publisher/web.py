@@ -23,7 +23,7 @@ import uvicorn
 from .barcode import BARCODE_KINDS, classify_lookup_query, extract_barcode
 from .inbox import (
     ZXING_AVAILABLE,
-    detect_codes_in_image,
+    detect_best_code_in_photos,
     flush_waiting_inbox,
     has_root_syncthing_temp,
     list_inbox_photos,
@@ -602,21 +602,18 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(e))
 
         sync = get_sync_dir()
-        # 0-token local barcode/QR detection if user didn't provide an explicit folder name
+        # 0-token local barcode/QR detection if user didn't provide an explicit folder name (1D barcode > QR)
         if not (folder or "").strip() and saved_paths:
-            for p in reversed(saved_paths):
-                local_codes = detect_codes_in_image(p)
-                if local_codes:
-                    best = local_codes[0]
-                    if best["kind"] in BARCODE_KINDS:
-                        desired = best["query"]
-                        target = sync / desired
-                        if not target.exists():
-                            (sync / saved_folder).rename(target)
-                            saved_folder = desired
-                    else:
-                        (sync / saved_folder / "qr.txt").write_text(best["query"] + "\n", encoding="utf-8")
-                    break
+            best = detect_best_code_in_photos(saved_paths)
+            if best:
+                if best["kind"] in BARCODE_KINDS:
+                    desired = best["query"]
+                    target = sync / desired
+                    if not target.exists():
+                        (sync / saved_folder).rename(target)
+                        saved_folder = desired
+                else:
+                    (sync / saved_folder / "qr.txt").write_text(best["query"] + "\n", encoding="utf-8")
 
         state = get_state()
         return {

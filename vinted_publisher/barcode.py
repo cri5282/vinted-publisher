@@ -73,14 +73,28 @@ def extract_barcode(text: str | None) -> tuple[str, str] | None:
         return _gtin14_to_barcode(gs1_compact.group(1))
 
     # Try extracting an embedded 12-13 digit barcode inside a descriptive folder name
-    match = re.search(r"(?<!\d)(\d{13}|\d{12})(?!\d)", text)
-    if match:
+    # Require a valid GS1 modulo-10 check digit so timestamps/lot numbers (e.g. C-202510241003-186354) are never false positives
+    for match in re.finditer(r"(?<!\d)(\d{13}|\d{12})(?!\d)", text):
         code = match.group(1)
+        if not _valid_gtin_check_digit(code):
+            continue
         if len(code) == 13 and (code.startswith("978") or code.startswith("979")):
             return code, "ISBN-13"
         return code, "EAN-13" if len(code) == 13 else "UPC-A"
 
     return None
+
+
+def _valid_gtin_check_digit(code: str) -> bool:
+    """Validate standard GS1 modulo-10 check digit for EAN-8 / UPC-A (12) / EAN-13 / GTIN-14."""
+    if not code.isdigit() or len(code) not in (8, 12, 13, 14):
+        return False
+    digits = [int(ch) for ch in code]
+    check = digits[-1]
+    body = digits[:-1]
+    # Weights alternate 3, 1 starting from the rightmost digit of body
+    total = sum(d * (3 if idx % 2 == 0 else 1) for idx, d in enumerate(reversed(body)))
+    return ((10 - (total % 10)) % 10) == check
 
 
 def _valid_isbn10(code: str) -> bool:

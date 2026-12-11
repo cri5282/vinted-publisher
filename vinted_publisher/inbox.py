@@ -156,77 +156,84 @@ def root_inbox_signature(sync_dir: Path) -> tuple[int, float, int]:
     return (len(photos), newest, total_size)
 
 
-def _code_priority(kind: str, query: str) -> int:
-    """Lower number = higher priority. 1D retail barcodes always beat generic brand QR URLs."""
+_LINEAR_FORMAT_TOKENS = (
+    "ean",
+    "upc",
+    "isbn",
+    "code128",
+    "code 128",
+    "code39",
+    "code 39",
+    "code93",
+    "code 93",
+    "itf",
+    "codabar",
+    "databar",
+)
+_RETAIL_LINEAR_TOKENS = ("ean", "upc", "isbn")
+
+
+def _is_linear_format(fmt: str) -> bool:
+    low = (fmt or "").lower()
+    return any(tok in low for tok in _LINEAR_FORMAT_TOKENS)
+
+
+def _code_priority(kind: str, query: str, *, is_linear: bool = False, fmt: str = "") -> int:
+    """Lower number = higher priority. Real 1D barcodes ALWAYS beat any 2D QR code."""
+    low_fmt = (fmt or "").lower()
+    if is_linear:
+        if kind in BARCODE_KINDS or any(tok in low_fmt for tok in _RETAIL_LINEAR_TOKENS):
+            return 0  # Highest: real 1D retail barcode (EAN-13 / ISBN / UPC / EAN-8)
+        return 1  # Other 1D linear barcode (Code128 / Code39 / ITF)
+
+    # 2D QR / DataMatrix codes always rank strictly below any 1D barcode
     if kind in BARCODE_KINDS:
-        return 1
+        return 2  # QR/GS1 carrying a verified GTIN/EAN/ISBN
     if kind == "QR_URL":
         parsed = urlparse(query)
         path = (parsed.path or "").strip("/")
         if path or parsed.query:
-            return 2  # Specific product URL
-        return 3  # Generic homepage URL (e.g. brand domain)
+            return 3  # Specific product QR URL
+        return 4  # Generic brand homepage QR URL
     if kind == "QR_CODE":
-        # Generic bare domain like www.brand.com gets lowest priority
         if re.fullmatch(r"(?:www\.)?[a-z0-9\-]+\.[a-z]{2,6}", query.strip(), re.IGNORECASE):
-            return 3
-        return 2
-    return 4
+            return 4
+        return 3
+    return 5
 
 
-def detect_codes_in_image(path: Path) -> list[dict[str, Any]]:
-    """Decode 1D barcodes and QR codes from an image locally (0 Gemini tokens)."""
-    if not ZXING_AVAILABLE or zxingcpp is None:
-        return []
-
-    try:
-        with Image.open(path) as raw_img:
-            img = ImageOps.exif_transpose(raw_img)
-            if max(img.size) > 1600:
-                img = img.copy()
-                img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-            rgb = img.convert("RGB")
-    except Exception:
-        return []
-
-    raw_results = []
-    try:
-        raw_results = zxingcpp.read_barcodes(
-            rgb,
-            try_rotate=True,
-            try_downscale=True,
-            try_invert=True,
-        )
-    except Exception:
-        raw_results = []
-
-    if not raw_results:
-        # Second pass: autocontrast + sharpness helps on shiny cellophane / low-contrast boxes
-        try:
-            gray = ImageOps.autocontrast(rgb.convert("L"))
-            sharp = ImageEnhance.Sharpness(gray).enhance(1.8)
-            raw_results = zxingcpp.read_barcodes(
-                sharp,
-                try_rotate=True,
-                try_downscale=True,
-                try_invert=True,
-            )
-        except Exception:
-            raw_results = []
-
-    seen: set[str] = set()
-    decoded: list[dict[str, Any]] = []
+def _collect_zxing_results(raw_results: list[Any], seen: set[str], decoded: list[dict[str, Any]]) -> bool:
+    """Append classified zxing results into `decoded`. Returns True if any 1D linear barcode was found."""
+    found_linear = False
     for r in raw_results:
         if not getattr(r, "valid", True):
             continue
         text = (getattr(r, "text", "") or "").strip()
         if not text:
             continue
-        classified = classify_lookup_query(text, allow_generic=False)
-        if not classified:
-            continue
+        fmt = str(getattr(r, "format", ""))
+        is_linear = _is_linear_format(fmt)
+
+        if is_linear:
+            classified = classify_lookup_query(text, allow_generic=False)
+            if not classified:
+                # Preserve valid 1D linear barcode even if unusual length
+                classified = (text, "BARCODE")
+        else:
+            # For 2D QR / DataMatrix: keep as QR_URL / QR_CODE unless it's a pure barcode/GS1 payload
+            classified = classify_lookup_query(text, allow_generic=False)
+            if not classified:
+                continue
+
         norm_query, kind = classified
-        key = f"{kind}:{norm_query}"
+        # Never let a 2D QR code impersonate a 1D retail barcode if it was just a lot/batch string
+        if not is_linear and kind in BARCODE_KINDS and not re.fullmatch(r"[\d\s\-_()]+", text):
+            norm_query, kind = text, "QR_CODE"
+
+        if is_linear:
+            found_linear = True
+
+        key = f"{'1d' if is_linear else '2d'}:{kind}:{norm_query}"
         if key in seen:
             continue
         seen.add(key)
@@ -235,13 +242,94 @@ def detect_codes_in_image(path: Path) -> list[dict[str, Any]]:
                 "raw": text,
                 "query": norm_query,
                 "kind": kind,
-                "format": str(getattr(r, "format", "")),
-                "priority": _code_priority(kind, norm_query),
+                "format": fmt,
+                "is_linear": is_linear,
+                "priority": _code_priority(kind, norm_query, is_linear=is_linear, fmt=fmt),
             }
         )
+    return found_linear
 
-    decoded.sort(key=lambda item: (item["priority"], item["query"]))
+
+def detect_codes_in_image(path: Path) -> list[dict[str, Any]]:
+    """Decode 1D barcodes and 2D QR codes locally (0 tokens), strictly prioritizing 1D barcodes over QR codes."""
+    if not ZXING_AVAILABLE or zxingcpp is None:
+        return []
+
+    try:
+        with Image.open(path) as raw_img:
+            orig = ImageOps.exif_transpose(raw_img).convert("RGB")
+    except Exception:
+        return []
+
+    seen: set[str] = set()
+    decoded: list[dict[str, Any]] = []
+
+    # Pass 1: fast high-res scan (up to 2400px) for both 1D barcodes & 2D QR codes
+    pass1_img = orig
+    if max(orig.size) > 2400:
+        pass1_img = orig.copy()
+        pass1_img.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+
+    found_linear = False
+    try:
+        r1 = zxingcpp.read_barcodes(
+            pass1_img,
+            try_rotate=True,
+            try_downscale=True,
+            try_invert=True,
+        )
+        found_linear = _collect_zxing_results(r1, seen, decoded)
+    except Exception:
+        pass
+
+    # Pass 2: if NO 1D linear barcode was found yet (even if QR codes were found!),
+    # run a dedicated sharpened grayscale 1D-only scan at up to 3200px so a real barcode always beats a QR code.
+    if not found_linear:
+        try:
+            lin_img = orig
+            if max(orig.size) > 3200:
+                lin_img = orig.copy()
+                lin_img.thumbnail((3200, 3200), Image.Resampling.LANCZOS)
+            gray_sharp = ImageEnhance.Sharpness(ImageOps.autocontrast(lin_img.convert("L"))).enhance(1.8)
+            linear_fmt = getattr(zxingcpp.BarcodeFormat, "AllLinear", zxingcpp.BarcodeFormat.All)
+            r2 = zxingcpp.read_barcodes(
+                gray_sharp,
+                formats=linear_fmt,
+                try_rotate=True,
+                try_downscale=True,
+                try_invert=True,
+            )
+            found_linear = _collect_zxing_results(r2, seen, decoded)
+            # Pass 3: if nothing at all found yet (neither 1D nor 2D), try sharpened grayscale for QR too
+            if not decoded and linear_fmt != zxingcpp.BarcodeFormat.All:
+                r3 = zxingcpp.read_barcodes(
+                    gray_sharp,
+                    try_rotate=True,
+                    try_downscale=True,
+                    try_invert=True,
+                )
+                _collect_zxing_results(r3, seen, decoded)
+        except Exception:
+            pass
+
+    decoded.sort(key=lambda item: (item["priority"], not item.get("is_linear", False), item["query"]))
     return decoded
+
+
+def detect_best_code_in_photos(photos: list[Path]) -> dict[str, Any] | None:
+    """Scan a product's photos (last photo first) and return the highest-priority code (1D barcode > QR)."""
+    best: dict[str, Any] | None = None
+    for p in reversed(photos):
+        codes = detect_codes_in_image(p)
+        if not codes:
+            continue
+        top = codes[0]
+        if best is None or top["priority"] < best["priority"]:
+            best = top
+        if best["priority"] == 0:
+            # Found a real 1D retail barcode (EAN/UPC/ISBN): no need to scan further
+            break
+    return best
 
 
 def is_covered_lens_separator(path: Path) -> bool:
@@ -521,13 +609,9 @@ def flush_waiting_inbox(
         else:
             base_folder = suggest_folder_slug(raw_name)
     else:
-        # 0-token local scan across ALL selected photos (barcode/QR can be in any position)
-        all_codes: list[dict[str, Any]] = []
-        for p in selected:
-            all_codes.extend(detect_codes_in_image(p))
-        all_codes.sort(key=lambda item: (item["priority"], item["query"]))
-        if all_codes:
-            best = all_codes[0]
+        # 0-token local scan across ALL selected photos (strictly prioritizing 1D barcode over QR in any position)
+        best = detect_best_code_in_photos(selected)
+        if best:
             detected_code = str(best["query"])
             detected_kind = str(best["kind"])
             has_label = True

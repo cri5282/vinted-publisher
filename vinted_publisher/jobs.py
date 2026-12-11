@@ -11,7 +11,7 @@ import time
 from typing import Any, Callable
 
 from . import ai, barcode, browser
-from .inbox import detect_codes_in_image, process_inbox
+from .inbox import detect_best_code_in_photos, process_inbox
 from .media import draft_screenshot_path, ordered_photos, read_folder_hint, resolve_folder_photos
 from .models import ListingData, StateStore, Status
 from .scanner import scan_directory
@@ -288,13 +288,11 @@ class JobManager:
             classified = barcode.classify_lookup_query(candidate_raw, allow_generic=is_explicit)
             barcode_info = prev_rec.get("barcode_info")
 
-            # 0-token local barcode/QR check inside folder photos (check last photo first)
+            # 0-token local barcode/QR check inside folder photos (strictly prioritizing 1D barcode > QR)
             if not classified and not folder.lower().startswith(("senza-etichetta", "no-code")):
-                for photo_path in reversed(photos):
-                    local_codes = detect_codes_in_image(photo_path)
-                    if local_codes:
-                        classified = (local_codes[0]["query"], local_codes[0]["kind"])
-                        break
+                best_local = detect_best_code_in_photos(photos)
+                if best_local:
+                    classified = (best_local["query"], best_local["kind"])
 
             query_str = classified[0] if classified else None
             query_kind = classified[1] if classified else None
