@@ -71,9 +71,16 @@ class SyncWatcher:
         self._jobs = jobs
 
         env_enabled = (os.getenv("AUTO_WATCH_SYNC", "true").strip().lower() in {"1", "true", "yes", "on"})
-        self._enabled = env_enabled if enabled is None else enabled
+        if enabled is None:
+            saved_enabled = self._state_fn().get_watcher_enabled()
+            self._enabled = env_enabled if saved_enabled is None else saved_enabled
+        else:
+            self._enabled = enabled
         self._poll_interval = float(os.getenv("WATCH_INTERVAL_SECONDS", "8")) if poll_interval is None else poll_interval
         self._settle_seconds = float(os.getenv("WATCH_SETTLE_SECONDS", "12")) if settle_seconds is None else settle_seconds
+        self._inbox_settle_seconds = (
+            float(os.getenv("WATCH_INBOX_SETTLE_SECONDS", "45")) if settle_seconds is None else settle_seconds
+        )
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -104,6 +111,12 @@ class SyncWatcher:
             if not enabled:
                 self._pending.clear()
                 self._root_pending = None
+        try:
+            st = self._state_fn()
+            st.reload()
+            st.set_watcher_enabled(enabled)
+        except Exception:
+            pass
         return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -116,6 +129,7 @@ class SyncWatcher:
                 "gemini_configured": bool(self._api_key_fn()),
                 "poll_interval": self._poll_interval,
                 "settle_seconds": self._settle_seconds,
+                "inbox_settle_seconds": self._inbox_settle_seconds,
                 "settling_folders": sorted(self._pending.keys()),
                 "last_check_at": self._last_check_at,
                 "last_triggered": dict(self._last_triggered) if self._last_triggered else None,
@@ -147,7 +161,7 @@ class SyncWatcher:
                 with self._lock:
                     if self._root_pending is None or self._root_pending[0] != root_sig:
                         self._root_pending = (root_sig, now_mono)
-                    elif now_mono - self._root_pending[1] >= self._settle_seconds:
+                    elif now_mono - self._root_pending[1] >= self._inbox_settle_seconds:
                         should_process_root = True
                 if should_process_root:
                     try:

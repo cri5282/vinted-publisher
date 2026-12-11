@@ -242,12 +242,13 @@ class JobManager:
                 if photos:
                     targets.append((f, photos))
         else:
-            inbox_res = process_inbox(sync_dir)
-            if inbox_res.get("created"):
-                self._emit(
-                    "log",
-                    message=f"Raggruppati automaticamente {len(inbox_res['created'])} articoli dalla cartella principale.",
-                )
+            if state.get_watcher_enabled() is not False:
+                inbox_res = process_inbox(sync_dir)
+                if inbox_res.get("created"):
+                    self._emit(
+                        "log",
+                        message=f"Raggruppati automaticamente {len(inbox_res['created'])} articoli dalla cartella principale.",
+                    )
             scanned = scan_directory(sync_dir)
             targets = [
                 (it.folder, it.photos)

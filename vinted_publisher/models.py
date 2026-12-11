@@ -221,5 +221,14 @@ class StateStore:
         self.save()
         return merged
 
+    def get_watcher_enabled(self) -> bool | None:
+        val = self._data.get("watcher_enabled")
+        return val if isinstance(val, bool) else None
+
+    def set_watcher_enabled(self, enabled: bool) -> bool:
+        self._data["watcher_enabled"] = bool(enabled)
+        self.save()
+        return bool(enabled)
+
     def pending_items(self) -> dict[str, dict]:
         return {k: v for k, v in self._data["processed"].items() if v["status"] in (Status.ANALYZED.value, Status.APPROVED.value)}
