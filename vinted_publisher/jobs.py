@@ -242,7 +242,12 @@ class JobManager:
                     targets.append((f, photos))
         else:
             scanned = scan_directory(sync_dir)
-            targets = [(it.folder, it.photos) for it in scanned if not state.is_processed(it.folder)]
+            targets = [
+                (it.folder, it.photos)
+                for it in scanned
+                if not state.is_processed(it.folder)
+                or (state.get_processed(it.folder) or {}).get("status") == Status.PENDING.value
+            ]
 
         total = len(targets)
         self._emit("scan_total", total=total, has_style=bool(style))

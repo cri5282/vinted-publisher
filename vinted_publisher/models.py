@@ -157,6 +157,47 @@ class StateStore:
             return True
         return False
 
+    def prune_missing(self, sync_dir: Path, scanned_folders: set[str] | None = None) -> list[str]:
+        """Remove unpublished state entries whose folder/files no longer exist in sync_dir.
+
+        Published and draft items are always preserved as history even if local photos are deleted.
+        """
+        if not sync_dir.exists() or not sync_dir.is_dir():
+            return []
+
+        keep_statuses = {Status.PUBLISHED.value, Status.DRAFT.value}
+        removed: list[str] = []
+
+        for folder, rec in list(self._data["processed"].items()):
+            status = (rec or {}).get("status", "")
+            if status in keep_statuses:
+                continue
+            if scanned_folders is not None and folder in scanned_folders:
+                continue
+
+            sub = sync_dir / folder
+            if sub.is_dir():
+                try:
+                    # Keep non-empty directories (e.g. mid-sync .syncthing.*.tmp or photos)
+                    if any(sub.iterdir()):
+                        continue
+                except OSError:
+                    continue
+            elif scanned_folders is None:
+                # Fallback check for root-level single photo matching folder stem
+                try:
+                    if any(f.is_file() and f.stem == folder for f in sync_dir.iterdir()):
+                        continue
+                except OSError:
+                    continue
+
+            del self._data["processed"][folder]
+            removed.append(folder)
+
+        if removed:
+            self.save()
+        return removed
+
     def get_style_cache(self) -> list[dict]:
         return self._data["style_cache"].get("listings", [])
 

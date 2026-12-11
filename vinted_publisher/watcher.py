@@ -134,6 +134,7 @@ class SyncWatcher:
 
         state = self._state_fn()
         state.reload()
+        state.prune_missing(sync)
 
         ready: list[str] = []
         seen_now: set[str] = set()

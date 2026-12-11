@@ -364,3 +364,67 @@ def test_upload_url_hint_and_barcode_endpoint(tmp_path: Path, monkeypatch):
     assert all(allow for _, allow in seen_queries)
 
 
+def test_prune_deleted_folders_preserves_published_and_retries_pending(tmp_path: Path, monkeypatch):
+    import time
+    import vinted_publisher.ai as ai_mod
+    import vinted_publisher.barcode as barcode_mod
+
+    sync = tmp_path / "sync"
+    sync.mkdir(parents=True)
+    state_path = tmp_path / "state.json"
+
+    # Existing folder with photos stuck in pending
+    alive = sync / "6298042001541"
+    alive.mkdir()
+    (alive / "01.jpg").write_bytes(_make_jpeg_bytes())
+
+    # Empty leftover folder (no photos, no syncthing tmp)
+    empty_dir = sync / "cartella-vuota"
+    empty_dir.mkdir()
+
+    store = StateStore(state_path)
+    store.mark("6298042001541", Status.PENDING)
+    store.mark("cartella-eliminata-pending", Status.PENDING)
+    store.mark("cartella-eliminata-analyzed", Status.ANALYZED, ListingData(title="Vecchio", price=20.0))
+    store.mark("cartella-vuota", Status.PENDING)
+    store.mark("gia-pubblicato", Status.PUBLISHED, ListingData(title="Pubblicato", price=30.0), listing_id="https://www.vinted.it/items/999")
+    store.mark("gia-bozza", Status.DRAFT, ListingData(title="Bozza", price=25.0))
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.setattr(barcode_mod, "research_product", lambda *_a, **_kw: {"found": False, "barcode": "", "query": "", "kind": "EAN-13"})
+    analyzed_folders: list[str] = []
+
+    def fake_analyze(photos, *_args, **_kwargs):
+        analyzed_folders.append(photos[0].parent.name)
+        return ListingData(title="Profumo Lattafa", description="Nuovo sigillato", price=35.0)
+
+    monkeypatch.setattr(ai_mod, "analyze_and_generate", fake_analyze)
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="", start_watcher=False)
+    client = TestClient(app)
+
+    res = client.get("/api/items")
+    assert res.status_code == 200
+    folders = {it["folder"] for it in res.json()["items"]}
+    # Deleted unpublished folders & empty leftover are automatically pruned
+    assert "cartella-eliminata-pending" not in folders
+    assert "cartella-eliminata-analyzed" not in folders
+    assert "cartella-vuota" not in folders
+    # Alive pending folder + published/draft history are kept
+    assert "6298042001541" in folders
+    assert "gia-pubblicato" in folders
+    assert "gia-bozza" in folders
+
+    # Bulk scan without explicit folder list retries the pending folder
+    scan_res = client.post("/api/jobs/scan", json={})
+    assert scan_res.status_code == 200
+    for _ in range(50):
+        if not app.state.jobs.is_running():
+            break
+        time.sleep(0.02)
+    assert analyzed_folders == ["6298042001541"]
+    updated = client.get("/api/items/6298042001541").json()
+    assert updated["status"] == "analyzed"
+
+
+

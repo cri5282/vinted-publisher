@@ -90,6 +90,9 @@ export function ArmadioView({
     const map: Record<string, number> = { all: items.length };
     for (const it of items) {
       map[it.status] = (map[it.status] || 0) + 1;
+      if (it.status === "pending") {
+        map["new"] = (map["new"] || 0) + 1;
+      }
     }
     return map;
   }, [items]);
@@ -97,7 +100,11 @@ export function ArmadioView({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return items.filter((it) => {
-      if (filter !== "all" && it.status !== filter) return false;
+      if (filter === "new") {
+        if (it.status !== "new" && it.status !== "pending") return false;
+      } else if (filter !== "all" && it.status !== filter) {
+        return false;
+      }
       if (!q) return true;
       const title = (it.listing_data?.title || "").toLowerCase();
       const brand = (it.listing_data?.brand || "").toLowerCase();

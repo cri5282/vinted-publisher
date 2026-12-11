@@ -326,8 +326,9 @@ def create_app(
     def _collect_all_items() -> list[dict[str, Any]]:
         sync = get_sync_dir()
         state = get_state()
-        processed = state.all_processed()
         scanned = {it.folder: it for it in scan_directory(sync)}
+        state.prune_missing(sync, set(scanned.keys()))
+        processed = state.all_processed()
         all_folders = sorted(set(processed.keys()) | set(scanned.keys()))
         items = [_serialize_item(f, processed.get(f), sync) for f in all_folders]
         # Sort newest processed first, keeping unanalyzed new folders near top
@@ -845,4 +846,10 @@ def create_app(
 def serve(port: int = 8765, host: str = "127.0.0.1"):
     """Start the FastAPI web server (used by `vinted web`)."""
     print(f"Vinted Publisher API attiva su http://{host}:{port}  (Ctrl+C per chiudere)")
-    uvicorn.run(create_app(), host=host, port=port, log_level="info")
+    uvicorn.run(
+        create_app(),
+        host=host,
+        port=port,
+        log_level="info",
+        timeout_graceful_shutdown=3,
+    )

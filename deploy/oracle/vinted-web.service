@@ -12,6 +12,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/home/%i/vinted-publisher/.venv/bin/vinted web --host 127.0.0.1 --port 8765
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=5
 
 [Install]
 WantedBy=multi-user.target
