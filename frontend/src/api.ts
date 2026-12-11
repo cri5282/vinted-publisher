@@ -221,14 +221,21 @@ export const api = {
     }>(cfg, `/api/inbox/process?auto_scan=${autoScan ? "true" : "false"}`, {
       method: "POST",
     }),
-  flushInbox: (cfg: ServerConfig, payload: { name?: string | null; auto_scan?: boolean }) =>
+  flushInbox: (
+    cfg: ServerConfig,
+    payload: { name?: string | null; filenames?: string[] | null; auto_scan?: boolean },
+  ) =>
     request<{
       created: { folder: string; photo_count: number; has_label: boolean; code: string | null; kind: string };
       item: InventoryItem;
       job?: JobRecord | null;
     }>(cfg, "/api/inbox/flush", {
       method: "POST",
-      body: JSON.stringify({ name: payload.name ?? null, auto_scan: payload.auto_scan ?? true }),
+      body: JSON.stringify({
+        name: payload.name ?? null,
+        filenames: payload.filenames && payload.filenames.length > 0 ? payload.filenames : null,
+        auto_scan: payload.auto_scan ?? true,
+      }),
     }),
   deleteInboxPhoto: (cfg: ServerConfig, filename: string) =>
     request<{ deleted: boolean }>(cfg, `/api/inbox/${encodeURIComponent(filename)}`, {

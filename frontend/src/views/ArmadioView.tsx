@@ -1,10 +1,13 @@
 import { useMemo, useState } from "react";
 import {
   Camera,
+  Check,
   ExternalLink,
   FolderSync,
   Image as ImageIcon,
   Layers,
+  Pause,
+  Play,
   QrCode,
   RefreshCw,
   ScanBarcode,
@@ -40,8 +43,9 @@ interface ArmadioViewProps {
   onStartScan: (folders?: string[]) => void;
   onStopJob: () => void;
   onProcessInbox: () => Promise<void>;
-  onFlushInbox: (name?: string) => Promise<void>;
+  onFlushInbox: (name?: string, filenames?: string[]) => Promise<void>;
   onDeleteInboxPhoto: (filename: string) => Promise<void>;
+  onToggleWatcher: (enabled: boolean) => Promise<void>;
 }
 
 const FILTERS: { key: "all" | ItemStatus; label: string }[] = [
@@ -79,11 +83,13 @@ export function ArmadioView({
   onProcessInbox,
   onFlushInbox,
   onDeleteInboxPhoto,
+  onToggleWatcher,
 }: ArmadioViewProps) {
   const [filter, setFilter] = useState<"all" | ItemStatus>("all");
   const [labelFilter, setLabelFilter] = useState<"all" | "labeled" | "unlabeled">("all");
   const [search, setSearch] = useState("");
   const [inboxName, setInboxName] = useState("");
+  const [selectedInbox, setSelectedInbox] = useState<string[]>([]);
   const [inboxBusy, setInboxBusy] = useState(false);
 
   const isScanning = job?.status === "running" && job.kind === "scan";
@@ -247,110 +253,180 @@ export function ArmadioView({
       )}
 
       {/* Flat Inbox: Loose Waiting Photos Card */}
-      {inbox && inbox.waiting_count > 0 && (
-        <section className="paper-card p-4 space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <Layers size={16} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
-                <h2 className="font-display text-sm font-bold">
-                  {inbox.waiting_count}{" "}
-                  {inbox.waiting_count === 1 ? "foto in attesa" : "foto in attesa"} del separatore
-                </h2>
-                {inbox.syncing && (
-                  <span
-                    className="rounded-full px-2 py-0.5 text-[11px] font-bold"
-                    style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
-                  >
-                    Syncthing in corso...
-                  </span>
-                )}
+      {inbox && inbox.waiting_count > 0 && (() => {
+        const availableSet = new Set(inbox.photos.map((p) => p.filename));
+        const activeSelected = selectedInbox.filter((fn) => availableSet.has(fn));
+        const togglePick = (fn: string) => {
+          setSelectedInbox((prev) =>
+            prev.includes(fn) ? prev.filter((x) => x !== fn) : [...prev, fn],
+          );
+        };
+        return (
+          <section className="paper-card p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Layers size={16} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  <h2 className="font-display text-sm font-bold">
+                    {inbox.waiting_count} foto in coda da raggruppare
+                  </h2>
+                  {inbox.syncing && (
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[11px] font-bold"
+                      style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+                    >
+                      Syncthing in corso...
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  <strong>Tocca le foto di un prodotto</strong> (anche se il barcode non è l&apos;ultimo) e premi{" "}
+                  <strong>Crea articolo</strong> — oppure usa <strong>Rileva codici</strong> per dividere in automatico.
+                </p>
               </div>
-              <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
-                Scatta il <strong>barcode/QR</strong> per chiudere con etichetta, oppure fai una{" "}
-                <strong>foto scura col dito sull&apos;obiettivo</strong> per chiudere senza etichetta (o raggruppa qui sotto).
-              </p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-subtle btn-sm shrink-0"
-              disabled={inboxBusy || inbox.syncing}
-              onClick={async () => {
-                setInboxBusy(true);
-                try {
-                  await onProcessInbox();
-                } finally {
-                  setInboxBusy(false);
-                }
-              }}
-            >
-              <ScanBarcode size={14} strokeWidth={1.75} />
-              Rileva codici
-            </button>
-          </div>
-
-          <div className="no-scrollbar flex items-center gap-2 overflow-x-auto pb-1">
-            {inbox.photos.map((p) => (
-              <div
-                key={p.filename}
-                className="relative h-16 w-16 shrink-0 overflow-hidden rounded-lg border"
-                style={{ borderColor: "var(--line)", background: "var(--surface)" }}
-              >
-                <img
-                  src={resolveMediaUrl(config, p.thumb_url)}
-                  alt={p.filename}
-                  loading="lazy"
-                  className="h-full w-full object-cover"
-                />
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                {watcher && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={inboxBusy}
+                    title={watcher.enabled ? "Metti in pausa l'auto-split mentre smisti foto vecchie" : "Riattiva auto-split automatico"}
+                    onClick={async () => {
+                      setInboxBusy(true);
+                      try {
+                        await onToggleWatcher(!watcher.enabled);
+                      } finally {
+                        setInboxBusy(false);
+                      }
+                    }}
+                  >
+                    {watcher.enabled ? <Pause size={13} strokeWidth={1.75} /> : <Play size={13} strokeWidth={1.75} />}
+                    {watcher.enabled ? "Pausa auto" : "Riattiva auto"}
+                  </button>
+                )}
                 <button
                   type="button"
-                  aria-label={`Rimuovi ${p.filename}`}
-                  title="Elimina foto dalla coda"
-                  disabled={inboxBusy}
+                  className="btn btn-subtle btn-sm"
+                  disabled={inboxBusy || inbox.syncing}
                   onClick={async () => {
                     setInboxBusy(true);
                     try {
-                      await onDeleteInboxPhoto(p.filename);
+                      await onProcessInbox();
+                      setSelectedInbox([]);
                     } finally {
                       setInboxBusy(false);
                     }
                   }}
-                  className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85"
                 >
-                  <X size={11} strokeWidth={2.2} />
+                  <ScanBarcode size={14} strokeWidth={1.75} />
+                  Rileva codici
                 </button>
               </div>
-            ))}
-          </div>
+            </div>
 
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <input
-              type="text"
-              className="field-input flex-1 py-2 text-xs sm:text-sm"
-              placeholder="Opzionale: nome prodotto o codice (lascia vuoto per 'Senza etichetta')"
-              value={inboxName}
-              onChange={(e) => setInboxName(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-primary btn-sm shrink-0"
-              disabled={inboxBusy || inbox.syncing}
-              onClick={async () => {
-                setInboxBusy(true);
-                try {
-                  await onFlushInbox(inboxName);
-                  setInboxName("");
-                } finally {
-                  setInboxBusy(false);
-                }
-              }}
-            >
-              <Sparkles size={14} strokeWidth={1.75} />
-              Raggruppa ora ({inbox.waiting_count})
-            </button>
-          </div>
-        </section>
-      )}
+            <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8">
+              {inbox.photos.map((p) => {
+                const pickIdx = activeSelected.indexOf(p.filename);
+                const isPicked = pickIdx !== -1;
+                return (
+                  <div
+                    key={p.filename}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => togglePick(p.filename)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        togglePick(p.filename);
+                      }
+                    }}
+                    className="relative aspect-[4/5] cursor-pointer overflow-hidden rounded-lg border-2 transition-all"
+                    style={{
+                      borderColor: isPicked ? "var(--thread)" : "var(--line)",
+                      background: "var(--surface)",
+                    }}
+                  >
+                    <img
+                      src={resolveMediaUrl(config, p.thumb_url)}
+                      alt={p.filename}
+                      loading="lazy"
+                      className="h-full w-full object-cover"
+                    />
+                    <span
+                      className="absolute left-1 top-1 flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[10px] font-bold"
+                      style={{
+                        background: isPicked ? "var(--thread)" : "rgba(18, 24, 28, 0.55)",
+                        color: "#fff",
+                      }}
+                    >
+                      {isPicked ? <Check size={11} strokeWidth={2.5} /> : p.index + 1}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Rimuovi ${p.filename}`}
+                      title="Elimina foto dalla coda"
+                      disabled={inboxBusy}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        setInboxBusy(true);
+                        try {
+                          await onDeleteInboxPhoto(p.filename);
+                          setSelectedInbox((prev) => prev.filter((x) => x !== p.filename));
+                        } finally {
+                          setInboxBusy(false);
+                        }
+                      }}
+                      className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-full bg-black/65 text-white hover:bg-black/85"
+                    >
+                      <X size={11} strokeWidth={2.2} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+              <input
+                type="text"
+                className="field-input flex-1 py-2 text-xs sm:text-sm"
+                placeholder="Opzionale: nome prodotto o codice (se vuoto legge eventuali barcode dalle foto)"
+                value={inboxName}
+                onChange={(e) => setInboxName(e.target.value)}
+              />
+              {activeSelected.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-subtle btn-sm shrink-0"
+                  disabled={inboxBusy}
+                  onClick={() => setSelectedInbox([])}
+                >
+                  Deseleziona
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm shrink-0"
+                disabled={inboxBusy || inbox.syncing}
+                onClick={async () => {
+                  setInboxBusy(true);
+                  try {
+                    await onFlushInbox(inboxName, activeSelected.length > 0 ? activeSelected : undefined);
+                    setInboxName("");
+                    setSelectedInbox([]);
+                  } finally {
+                    setInboxBusy(false);
+                  }
+                }}
+              >
+                <Sparkles size={14} strokeWidth={1.75} />
+                {activeSelected.length > 0
+                  ? `Crea articolo (${activeSelected.length} foto)`
+                  : `Raggruppa tutte (${inbox.waiting_count})`}
+              </button>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* Search + Filter Strip */}
       <div className="space-y-2.5">

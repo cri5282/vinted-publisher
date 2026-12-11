@@ -136,6 +136,7 @@ class FetchStyleRequest(BaseModel):
 
 class InboxFlushRequest(BaseModel):
     name: str | None = None
+    filenames: list[str] | None = None
     auto_scan: bool = True
 
 
@@ -616,7 +617,7 @@ def create_app(
     def trigger_inbox_flush(body: InboxFlushRequest):
         sync = get_sync_dir()
         try:
-            created = flush_waiting_inbox(sync, name=body.name)
+            created = flush_waiting_inbox(sync, name=body.name, filenames=body.filenames)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         job = None

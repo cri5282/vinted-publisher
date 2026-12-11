@@ -472,14 +472,33 @@ def process_inbox(
     }
 
 
-def flush_waiting_inbox(sync_dir: Path, *, name: str | None = None) -> dict[str, Any]:
-    """Group all currently waiting loose root photos into a single product folder (with optional name/code)."""
+def flush_waiting_inbox(
+    sync_dir: Path,
+    *,
+    name: str | None = None,
+    filenames: list[str] | None = None,
+) -> dict[str, Any]:
+    """Group waiting loose root photos (all or selected `filenames`) into a single product folder.
+
+    If `name` is omitted, scans all selected photos locally with `zxing-cpp` (0 tokens) so
+    barcodes/QRs in ANY position (first, middle, or last) are detected automatically.
+    """
     if has_root_syncthing_temp(sync_dir):
         raise ValueError("Syncthing sta ancora sincronizzando foto nella cartella principale. Riprova tra qualche secondo.")
 
     loose = list_inbox_photos(sync_dir)
     if not loose:
         raise ValueError("Nessuna foto sciolta in attesa nella cartella principale.")
+
+    if filenames:
+        wanted: set[str] = set()
+        for fn in filenames:
+            wanted.add(validate_segment(fn))
+        selected = [p for p in loose if p.name in wanted]
+        if not selected:
+            raise ValueError("Nessuna delle foto selezionate è presente nella coda.")
+    else:
+        selected = loose
 
     raw_name = (name or "").strip()
     qr_hint: str | None = None
@@ -502,12 +521,28 @@ def flush_waiting_inbox(sync_dir: Path, *, name: str | None = None) -> dict[str,
         else:
             base_folder = suggest_folder_slug(raw_name)
     else:
-        base_folder = f"senza-etichetta-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        # 0-token local scan across ALL selected photos (barcode/QR can be in any position)
+        all_codes: list[dict[str, Any]] = []
+        for p in selected:
+            all_codes.extend(detect_codes_in_image(p))
+        all_codes.sort(key=lambda item: (item["priority"], item["query"]))
+        if all_codes:
+            best = all_codes[0]
+            detected_code = str(best["query"])
+            detected_kind = str(best["kind"])
+            has_label = True
+            if detected_kind in BARCODE_KINDS:
+                base_folder = detected_code
+            else:
+                base_folder = suggest_folder_slug(detected_code)
+                qr_hint = detected_code
+        else:
+            base_folder = f"senza-etichetta-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
 
-    folder = _move_group_to_folder(sync_dir, loose, base_folder, qr_hint=qr_hint)
+    folder = _move_group_to_folder(sync_dir, selected, base_folder, qr_hint=qr_hint)
     return {
         "folder": folder,
-        "photo_count": len(loose),
+        "photo_count": len(selected),
         "has_label": has_label,
         "code": detected_code,
         "kind": detected_kind,

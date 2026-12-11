@@ -242,10 +242,15 @@ export function App() {
     }
   }
 
-  async function handleFlushInbox(name?: string) {
+  async function handleFlushInbox(name?: string, filenames?: string[]) {
     try {
-      const res = await api.flushInbox(config, { name: name?.trim() || null, auto_scan: true });
-      notify(`Creato articolo "${res.created.folder}" (${res.created.photo_count} foto).`);
+      const res = await api.flushInbox(config, {
+        name: name?.trim() || null,
+        filenames: filenames && filenames.length > 0 ? filenames : null,
+        auto_scan: true,
+      });
+      const labelTxt = res.created.has_label && res.created.code ? ` · ${res.created.code}` : "";
+      notify(`Creato articolo "${res.created.folder}" (${res.created.photo_count} foto${labelTxt}).`);
       await refreshAll();
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "Impossibile raggruppare le foto.", "err");
@@ -509,6 +514,7 @@ export function App() {
               onProcessInbox={handleProcessInbox}
               onFlushInbox={handleFlushInbox}
               onDeleteInboxPhoto={handleDeleteInboxPhoto}
+              onToggleWatcher={handleToggleWatcher}
             />
           )}
 

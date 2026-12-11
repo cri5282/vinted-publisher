@@ -592,6 +592,20 @@ def test_flat_inbox_barcode_dark_separator_and_low_token_pipeline(tmp_path: Path
     assert it_nl["barcode_info"]["kind"] == "NO_LABEL"
     assert it_nl["barcode_info"]["has_label"] is False
 
+    # Selective flush with barcode in FIRST photo (not last) leaves remaining photo in queue
+    (sync / "20261211_160205.jpg").write_bytes(_make_ean13_jpeg("6298042001541"))
+    (sync / "20261211_160210.jpg").write_bytes(_make_patterned_jpeg(5))
+    sel_r = client.post(
+        "/api/inbox/flush",
+        headers=hdr,
+        json={"name": "", "filenames": ["20261211_160205.jpg", "20261211_160210.jpg"], "auto_scan": False},
+    )
+    assert sel_r.status_code == 200
+    assert sel_r.json()["created"]["folder"] == "6298042001541"
+    assert sel_r.json()["created"]["has_label"] is True
+    assert sel_r.json()["created"]["photo_count"] == 2
+    assert sel_r.json()["inbox"]["waiting_count"] == 1
+
     # Flush remaining trailing waiting photo from PWA
     flush_r = client.post("/api/inbox/flush", headers=hdr, json={"name": "", "auto_scan": False})
     assert flush_r.status_code == 200
