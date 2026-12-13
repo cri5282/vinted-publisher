@@ -55,6 +55,13 @@ from .trash import (
     resolve_trash_photo,
     restore_from_trash,
 )
+from .visual_search import (
+    build_external_lens_urls,
+    build_listing_from_report,
+    configured_visual_providers,
+    fetch_product_metadata_zero_token,
+    search_photo_visually,
+)
 from .watcher import SyncWatcher
 
 load_dotenv()
@@ -146,6 +153,17 @@ class InboxFlushRequest(BaseModel):
     name: str | None = None
     filenames: list[str] | None = None
     auto_scan: bool = True
+
+
+class VisualSearchRequest(BaseModel):
+    provider: str | None = None
+
+
+class ImportUrlRequest(BaseModel):
+    url: str
+    title_hint: str | None = None
+    product_type: str | None = None
+    overwrite_fields: bool = True
 
 
 def _parse_origins(raw: str | None) -> list[str]:
@@ -275,11 +293,23 @@ def create_app(
             return
         raise HTTPException(status_code=401, detail="Accesso media non autorizzato.")
 
-    def _media_query(resource: str) -> str:
+    def _media_query(resource: str, ttl_seconds: int = 3600) -> str:
         token = get_web_token()
         if not token:
             return ""
-        return f"mt={sign_media_token(token, resource)}"
+        return f"mt={sign_media_token(token, resource, ttl_seconds=ttl_seconds)}"
+
+    def _resolve_public_origin(request: Request) -> str:
+        configured = (os.getenv("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
+        if configured:
+            return configured
+        xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
+        xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        scheme = xf_proto or request.url.scheme or "https"
+        host = xf_host or request.headers.get("host") or request.url.netloc
+        if not host:
+            return ""
+        return f"{scheme}://{host}".rstrip("/")
 
     def _serialize_item(folder: str, rec: dict[str, Any] | None, sync: Path) -> dict[str, Any]:
         photos = resolve_folder_photos(sync, folder)
@@ -289,12 +319,14 @@ def create_app(
             mq = _media_query(res_id)
             q_full = f"?{mq}" if mq else ""
             q_thumb = f"?thumb=1&{mq}" if mq else "?thumb=1"
+            q_web = f"?web=1&{mq}" if mq else "?web=1"
             photo_items.append(
                 {
                     "index": idx,
                     "filename": p.name,
                     "url": f"/api/media/photo/{folder}/{p.name}{q_full}",
                     "thumb_url": f"/api/media/photo/{folder}/{p.name}{q_thumb}",
+                    "lens_url": f"/api/media/photo/{folder}/{p.name}{q_web}",
                 }
             )
 
@@ -470,6 +502,8 @@ def create_app(
                 "gemini_configured": bool(get_api_key()),
                 "display": os.getenv("DISPLAY") or None,
                 "heif_supported": HEIF_SUPPORTED,
+                "visual_search_providers": configured_visual_providers(),
+                "visual_search_configured": bool(configured_visual_providers()),
             },
             "style": {
                 "count": len(style_meta["listings"]),
@@ -805,6 +839,7 @@ def create_app(
         request: Request,
         filename: str,
         thumb: bool = Query(default=False),
+        web: bool = Query(default=False),
         mt: str | None = Query(default=None),
     ):
         try:
@@ -821,6 +856,12 @@ def create_app(
                 return FileResponse(tpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=120"})
             except Exception:
                 pass
+        if web:
+            try:
+                wpath = ensure_thumbnail(path, "__inbox__", max_size=1280)
+                return FileResponse(wpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=120"})
+            except Exception:
+                pass
         return FileResponse(path, headers={"Cache-Control": "private, max-age=120"})
 
     @app.get("/api/media/photo/{folder}/{filename}")
@@ -829,6 +870,7 @@ def create_app(
         folder: str,
         filename: str,
         thumb: bool = Query(default=False),
+        web: bool = Query(default=False),
         mt: str | None = Query(default=None),
     ):
         try:
@@ -844,6 +886,12 @@ def create_app(
             try:
                 tpath = ensure_thumbnail(path, folder)
                 return FileResponse(tpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+            except Exception:
+                pass
+        if web:
+            try:
+                wpath = ensure_thumbnail(path, folder, max_size=1280)
+                return FileResponse(wpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
             except Exception:
                 pass
         return FileResponse(path, headers={"Cache-Control": "private, max-age=300"})
@@ -936,6 +984,144 @@ def create_app(
             "query": query_str,
             "kind": query_kind,
             "item": _serialize_item(folder, updated, get_sync_dir()),
+        }
+
+    # --- Zero-Token Visual Photo Search & Link Importer ---
+
+    @app.post("/api/items/{folder}/photos/{filename}/visual-search", dependencies=[Depends(require_auth)])
+    def visual_search_photo(
+        folder: str,
+        filename: str,
+        request: Request,
+        body: VisualSearchRequest | None = None,
+    ):
+        try:
+            folder = validate_segment(folder)
+            filename = validate_segment(filename)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        sync = get_sync_dir()
+        path = resolve_photo_path(sync, folder, filename)
+        if not path or not path.exists():
+            raise HTTPException(status_code=404, detail="Foto non trovata.")
+
+        res_id = f"photo:{folder}/{filename}"
+        mq = _media_query(res_id, ttl_seconds=900)
+        q_str = f"?web=1&{mq}" if mq else "?web=1"
+        origin = _resolve_public_origin(request)
+        image_url = (
+            f"{origin}/api/media/photo/{folder}/{filename}{q_str}"
+            if origin
+            else f"/api/media/photo/{folder}/{filename}{q_str}"
+        )
+        external_urls = build_external_lens_urls(image_url)
+
+        available = configured_visual_providers()
+        requested_provider = (body.provider if body else None) or ""
+        if not available and not requested_provider.strip():
+            return {
+                "configured": False,
+                "available_providers": [],
+                "provider": None,
+                "best_guesses": [],
+                "entities": [],
+                "matches": [],
+                "external_urls": external_urls,
+                "image_url": image_url,
+                "hint": (
+                    "Nessuna chiave API per ricerca in-app configurata: usa 'Apri su Google Lens' "
+                    "oppure aggiungi GOOGLE_VISION_API_KEY (1.000/mese gratis) o SERPAPI_API_KEY in .env su Oracle."
+                ),
+            }
+
+        try:
+            res = search_photo_visually(
+                path,
+                public_image_url=image_url,
+                provider=requested_provider.strip() or None,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Errore ricerca visiva: {e}")
+
+        return {
+            "configured": True,
+            "available_providers": available,
+            "provider": res["provider"],
+            "best_guesses": res.get("best_guesses", []),
+            "entities": res.get("entities", []),
+            "matches": res.get("matches", []),
+            "external_urls": external_urls,
+            "image_url": image_url,
+        }
+
+    @app.post("/api/items/{folder}/import-url", dependencies=[Depends(require_auth)])
+    def import_item_from_url(folder: str, body: ImportUrlRequest):
+        try:
+            folder = validate_segment(folder)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+        sync = get_sync_dir()
+        state = get_state()
+        existing = state.get_processed(folder)
+        photos = resolve_folder_photos(sync, folder)
+        if existing is None and not photos:
+            raise HTTPException(status_code=404, detail="Articolo non trovato.")
+
+        raw_input = (body.url or "").strip()
+        if not raw_input:
+            raise HTTPException(status_code=400, detail="Inserisci un link prodotto o un codice a barre.")
+
+        report = fetch_product_metadata_zero_token(raw_input)
+        title_hint = (body.title_hint or "").strip()
+        if not report.get("found") and title_hint:
+            report["product_name"] = title_hint
+            report["found"] = True
+            if raw_input.lower().startswith(("http://", "https://")):
+                sources = list(report.get("sources") or [])
+                if not any(s.get("url") == raw_input for s in sources):
+                    from urllib.parse import urlparse as _up
+                    sources.append({"title": _up(raw_input).netloc or "Link", "url": raw_input})
+                report["sources"] = sources
+            hits = list(report.get("providers_hit") or [])
+            if "visual_match_title" not in hits:
+                hits.append("visual_match_title")
+            report["providers_hit"] = hits
+
+        if not report.get("found"):
+            raise HTTPException(
+                status_code=422,
+                detail="Impossibile estrarre i dati da questo link o codice (il sito potrebbe bloccare la lettura automatica). Prova un altro risultato o inserisci il nome prodotto.",
+            )
+
+        existing_ld = (
+            ListingData.from_dict(existing["listing_data"])
+            if existing and existing.get("listing_data")
+            else None
+        )
+        new_ld = build_listing_from_report(
+            report,
+            templates=state.get_templates(),
+            existing=existing_ld,
+            forced_product_type=body.product_type,
+            overwrite=body.overwrite_fields,
+        )
+        cur_status = existing.get("status") if existing else "new"
+        next_status: Status | None = Status.ANALYZED if cur_status in ("new", Status.PENDING.value, None, "") else None
+
+        updated = state.update(
+            folder,
+            status=next_status,
+            listing_data=new_ld,
+            barcode_info=report,
+        )
+        return {
+            "imported": True,
+            "tokens_used": 0,
+            "report": report,
+            "item": _serialize_item(folder, updated, sync),
         }
 
     # --- Jobs & SSE ---

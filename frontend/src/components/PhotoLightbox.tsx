@@ -6,16 +6,18 @@ import {
   Download,
   Loader2,
   RotateCw,
+  ScanSearch,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { downloadMediaFile, resolveMediaUrl } from "../api";
+import { buildGoogleLensUrl, downloadMediaFile, resolveMediaUrl } from "../api";
 import type { ServerConfig } from "../types";
 
 export interface LightboxPhoto {
   url: string;
   thumb_url?: string;
+  lens_url?: string;
   filename: string;
   caption?: string;
 }
@@ -26,6 +28,7 @@ interface PhotoLightboxProps {
   index: number | null;
   onIndexChange: (index: number | null) => void;
   onNotify?: (msg: string, tone?: "ok" | "err") => void;
+  onVisualSearch?: (photo: LightboxPhoto) => void;
 }
 
 const MIN_SCALE = 1;
@@ -37,6 +40,7 @@ export function PhotoLightbox({
   index,
   onIndexChange,
   onNotify,
+  onVisualSearch,
 }: PhotoLightboxProps) {
   const open = index !== null && index >= 0 && index < photos.length;
   const current = open ? photos[index] : null;
@@ -270,6 +274,33 @@ export function PhotoLightbox({
               </button>
 
               <span className="mx-1 h-4 w-px bg-white/15" aria-hidden="true" />
+
+              {current && onVisualSearch ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = current;
+                    onIndexChange(null);
+                    onVisualSearch(target);
+                  }}
+                  title="Cerca questa foto online (0 token)"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/15 px-2.5 text-xs font-bold text-white transition-colors hover:bg-white/25"
+                >
+                  <ScanSearch size={14} strokeWidth={1.9} />
+                  <span className="hidden sm:inline">Cerca foto</span>
+                </button>
+              ) : current && !current.filename.startsWith("bozza-") ? (
+                <a
+                  href={buildGoogleLensUrl(config, current)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Cerca questa foto su Google Lens (0 token)"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-white/15 px-2.5 text-xs font-bold text-white transition-colors hover:bg-white/25"
+                >
+                  <ScanSearch size={14} strokeWidth={1.9} />
+                  <span className="hidden sm:inline">Lens</span>
+                </a>
+              ) : null}
 
               <button
                 type="button"

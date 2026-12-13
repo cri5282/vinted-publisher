@@ -284,6 +284,17 @@ export function ServerView({
                   {overview.config.gemini_configured ? "Configurata" : "Mancante"}
                 </dd>
               </div>
+              <div>
+                <dt className="text-xs" style={{ color: "var(--muted)" }}>Ricerca visiva (0 token)</dt>
+                <dd
+                  className="font-bold"
+                  style={{ color: overview.config.visual_search_configured ? "var(--ok)" : "var(--muted)" }}
+                >
+                  {overview.config.visual_search_providers?.length
+                    ? overview.config.visual_search_providers.join(", ")
+                    : "Solo Google Lens esterno"}
+                </dd>
+              </div>
               <div className="col-span-2">
                 <dt className="text-xs" style={{ color: "var(--muted)" }}>Cartella SYNC_DIR</dt>
                 <dd className="font-mono text-xs break-all">

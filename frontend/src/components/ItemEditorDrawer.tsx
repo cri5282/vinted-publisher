@@ -7,11 +7,13 @@ import {
   Download,
   ExternalLink,
   ImagePlus,
+  Link2,
   Loader2,
   QrCode,
   RotateCcw,
   Save,
   ScanBarcode,
+  ScanSearch,
   Search,
   SkipForward,
   Sparkles,
@@ -20,8 +22,22 @@ import {
   X,
   ZoomIn,
 } from "lucide-react";
-import { api, ApiError, downloadMediaFile, resolveMediaUrl } from "../api";
-import type { InventoryItem, ListingData, ServerConfig, TemplatesConfig } from "../types";
+import {
+  api,
+  ApiError,
+  buildGoogleLensUrl,
+  buildVisualSearchExternalUrl,
+  downloadMediaFile,
+  resolveMediaUrl,
+} from "../api";
+import type {
+  InventoryItem,
+  ListingData,
+  PhotoItem,
+  ServerConfig,
+  TemplatesConfig,
+  VisualSearchResponse,
+} from "../types";
 import {
   formatEuro,
   isHttpUrl,
@@ -34,7 +50,7 @@ import { StatusBadge } from "./StatusBadge";
 
 function lookupKindLabel(kind: string): string {
   if (kind === "NO_LABEL") return "Senza etichetta";
-  if (kind === "QR_URL") return "Link QR verificato";
+  if (kind === "QR_URL") return "Link / pagina prodotto";
   if (kind === "QR_CODE") return "Codice QR verificato";
   if (kind === "PRODUCT_NAME") return "Ricerca web verificata";
   return `${kind} verificato`;
@@ -46,6 +62,7 @@ interface ItemEditorDrawerProps {
   onOpenChange: (open: boolean) => void;
   config: ServerConfig;
   templates: TemplatesConfig | null;
+  visualSearchProviders?: string[];
   busy: boolean;
   onUpdated: (item: InventoryItem) => void;
   onAnalyzeSingle: (folder: string, productType?: string | null) => void;
@@ -74,6 +91,7 @@ export function ItemEditorDrawer({
   onOpenChange,
   config,
   templates,
+  visualSearchProviders = [],
   busy,
   onUpdated,
   onAnalyzeSingle,
@@ -91,8 +109,22 @@ export function ItemEditorDrawer({
   const [showScreenshot, setShowScreenshot] = useState(false);
   const [lightbox, setLightbox] = useState<{ photos: LightboxPhoto[]; index: number } | null>(null);
   const [downloadingFile, setDownloadingFile] = useState<string | null>(null);
+  const [visualPhoto, setVisualPhoto] = useState<PhotoItem | null>(null);
+  const [visualBusy, setVisualBusy] = useState(false);
+  const [visualResult, setVisualResult] = useState<VisualSearchResponse | null>(null);
+  const [visualError, setVisualError] = useState<string | null>(null);
+  const [importUrlInput, setImportUrlInput] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const addPhotosRef = useRef<HTMLInputElement | null>(null);
+  const itemFolder = item?.folder ?? null;
+
+  useEffect(() => {
+    setVisualPhoto(null);
+    setVisualResult(null);
+    setVisualError(null);
+    setImportUrlInput("");
+  }, [itemFolder]);
 
   useEffect(() => {
     if (!item) return;
@@ -124,6 +156,56 @@ export function ItemEditorDrawer({
       onNotify(e instanceof Error ? e.message : "Impossibile scaricare la foto.", "err");
     } finally {
       setDownloadingFile(null);
+    }
+  }
+
+  async function runInAppVisualSearch(photo: PhotoItem, provider?: string | null) {
+    if (!item || visualBusy) return;
+    setVisualBusy(true);
+    setVisualError(null);
+    try {
+      const res = await api.visualSearchPhoto(config, item.folder, photo.filename, provider);
+      setVisualResult(res);
+    } catch (e) {
+      setVisualError(e instanceof ApiError ? e.message : "Errore durante la ricerca visiva.");
+    } finally {
+      setVisualBusy(false);
+    }
+  }
+
+  function handleOpenVisualSearch(photo: PhotoItem) {
+    setVisualPhoto(photo);
+    setVisualError(null);
+    setVisualResult(null);
+    if (visualSearchProviders.length > 0) {
+      void runInAppVisualSearch(photo);
+    }
+  }
+
+  async function handleImportFromUrl(url: string, titleHint?: string) {
+    if (!item || importBusy) return;
+    const clean = url.trim();
+    if (!clean) return;
+    setImportBusy(true);
+    try {
+      const res = await api.importFromUrl(config, item.folder, {
+        url: clean,
+        title_hint: titleHint ?? null,
+        product_type: form.product_type || null,
+        overwrite_fields: true,
+      });
+      onUpdated(res.item);
+      setVisualPhoto(null);
+      setVisualResult(null);
+      setImportUrlInput("");
+      onNotify("Scheda compilata a 0 token!");
+    } catch (e) {
+      onNotify(
+        e instanceof ApiError ? e.message : "Impossibile importare i dati da questo link.",
+        "err",
+      );
+    } finally {
+      setImportBusy(false);
     }
   }
 
@@ -356,7 +438,10 @@ export function ItemEditorDrawer({
                       onDrop={() => handleDrop(pos)}
                       className="group relative overflow-hidden rounded-lg border"
                       style={{
-                        borderColor: pos === 0 ? "var(--thread)" : "var(--line)",
+                        borderColor:
+                          visualPhoto?.filename === photo.filename || pos === 0
+                            ? "var(--thread)"
+                            : "var(--line)",
                         background: "var(--tag)",
                       }}
                     >
@@ -367,6 +452,7 @@ export function ItemEditorDrawer({
                             photos: orderedPhotos.map((p) => ({
                               url: p.url,
                               thumb_url: p.thumb_url,
+                              lens_url: p.lens_url,
                               filename: p.filename,
                             })),
                             index: pos,
@@ -440,6 +526,22 @@ export function ItemEditorDrawer({
                         <div className="flex items-center gap-0.5">
                           <button
                             type="button"
+                            onClick={() => handleOpenVisualSearch(photo)}
+                            title="Cerca questa foto online (0 token)"
+                            aria-label={`Cerca ${photo.filename} online`}
+                            className="rounded p-1"
+                            style={{
+                              color: "var(--thread)",
+                              background:
+                                visualPhoto?.filename === photo.filename
+                                  ? "var(--thread-soft)"
+                                  : "transparent",
+                            }}
+                          >
+                            <ScanSearch size={14} strokeWidth={1.85} />
+                          </button>
+                          <button
+                            type="button"
                             disabled={downloadingFile === photo.filename}
                             onClick={() => handleDownloadPhoto(photo.url, photo.filename)}
                             title="Scarica foto originale"
@@ -467,6 +569,265 @@ export function ItemEditorDrawer({
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+
+              {/* Visual Single-Photo Lookup Panel (Option 1 + Option 2, 0 Gemini tokens) */}
+              {visualPhoto && (
+                <div
+                  className="mt-4 rounded-xl border p-4 space-y-4"
+                  style={{ borderColor: "var(--thread)", background: "var(--surface)" }}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <img
+                        src={resolveMediaUrl(config, visualPhoto.thumb_url)}
+                        alt={visualPhoto.filename}
+                        className="h-12 w-10 shrink-0 rounded-md border object-cover"
+                        style={{ borderColor: "var(--line)" }}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-display text-sm font-bold">
+                            Ricerca visiva da singola foto
+                          </h4>
+                          <span
+                            className="rounded-full px-2 py-0.5 text-[10px] font-bold"
+                            style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                          >
+                            0 token Gemini
+                          </span>
+                        </div>
+                        <p className="truncate font-mono text-[11px]" style={{ color: "var(--muted)" }}>
+                          {visualPhoto.filename}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Chiudi ricerca visiva"
+                      onClick={() => {
+                        setVisualPhoto(null);
+                        setVisualResult(null);
+                        setVisualError(null);
+                      }}
+                      className="rounded p-1 hover:opacity-75"
+                      style={{ color: "var(--muted)" }}
+                    >
+                      <X size={16} strokeWidth={1.75} />
+                    </button>
+                  </div>
+
+                  {/* Option 1: External Google Lens + 0-token URL Importer */}
+                  <div
+                    className="rounded-lg border p-3 space-y-2.5"
+                    style={{ borderColor: "var(--line)", background: "var(--tag)" }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-bold">
+                        1. Google Lens esterno + Importa link
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <a
+                          href={buildGoogleLensUrl(config, visualPhoto)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-primary btn-sm"
+                        >
+                          <ScanSearch size={14} strokeWidth={1.75} />
+                          Apri su Google Lens
+                          <ExternalLink size={12} strokeWidth={1.75} />
+                        </a>
+                        <a
+                          href={buildVisualSearchExternalUrl(config, visualPhoto, "bing")}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-subtle btn-sm"
+                        >
+                          Bing
+                        </a>
+                        <a
+                          href={buildVisualSearchExternalUrl(config, visualPhoto, "yandex")}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-subtle btn-sm"
+                        >
+                          Yandex
+                        </a>
+                      </div>
+                    </div>
+
+                    <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+                      Trova la pagina del prodotto su Lens, copia il link (o il barcode EAN/ISBN) e incollalo qui sotto per compilare titolo, specifiche e descrizione a 0 token:
+                    </p>
+
+                    <div className="flex flex-col gap-2 sm:flex-row">
+                      <input
+                        type="text"
+                        className="field-input flex-1 py-2 text-xs sm:text-sm"
+                        placeholder="Incolla link prodotto (https://...) oppure codice EAN/ISBN"
+                        value={importUrlInput}
+                        onChange={(e) => setImportUrlInput(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm shrink-0"
+                        disabled={importBusy || !importUrlInput.trim()}
+                        onClick={() => handleImportFromUrl(importUrlInput)}
+                      >
+                        {importBusy ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <Link2 size={14} strokeWidth={1.75} />
+                        )}
+                        Importa (0 token)
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Option 2: In-App Visual Search (0 Gemini tokens) */}
+                  <div
+                    className="rounded-lg border p-3 space-y-2.5"
+                    style={{ borderColor: "var(--line)", background: "var(--tag)" }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold">
+                          2. Risultati direttamente in-app
+                        </span>
+                        {visualSearchProviders.length > 0 && (
+                          <span className="ml-2 text-[11px]" style={{ color: "var(--ok)" }}>
+                            ({visualSearchProviders.join(", ")})
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={visualBusy}
+                        onClick={() => runInAppVisualSearch(visualPhoto)}
+                      >
+                        {visualBusy ? (
+                          <Loader2 size={14} className="animate-spin" />
+                        ) : (
+                          <Search size={14} strokeWidth={1.75} />
+                        )}
+                        {visualResult ? "Ripeti ricerca in-app" : "Cerca in-app (0 token)"}
+                      </button>
+                    </div>
+
+                    {visualError && (
+                      <p className="text-xs font-bold" style={{ color: "var(--err)" }}>
+                        {visualError}
+                      </p>
+                    )}
+
+                    {visualResult && !visualResult.configured && (
+                      <div
+                        className="rounded-md border p-2.5 text-xs space-y-1.5"
+                        style={{ borderColor: "var(--line)", background: "var(--surface)", color: "var(--muted)" }}
+                      >
+                        <p>{visualResult.hint}</p>
+                        <code className="block rounded px-2 py-1 font-mono text-[11px]" style={{ background: "var(--tag)", color: "var(--ink)" }}>
+                          GOOGLE_VISION_API_KEY=... &nbsp;# oppure SERPAPI_API_KEY=...
+                        </code>
+                      </div>
+                    )}
+
+                    {visualResult?.configured && (
+                      <div className="space-y-2.5">
+                        {visualResult.best_guesses.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-bold" style={{ color: "var(--muted)" }}>
+                              Ipotesi:
+                            </span>
+                            {visualResult.best_guesses.map((guess) => (
+                              <button
+                                key={guess}
+                                type="button"
+                                onClick={() => setBarcodeInput(guess)}
+                                title="Copia nel campo ricerca prodotto"
+                                className="rounded-full border px-2.5 py-0.5 text-[11px] font-bold hover:opacity-80"
+                                style={{
+                                  borderColor: "var(--line)",
+                                  background: "var(--surface)",
+                                  color: "var(--ink)",
+                                }}
+                              >
+                                {guess}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {visualResult.matches.length === 0 ? (
+                          <p className="text-xs" style={{ color: "var(--muted)" }}>
+                            Nessuna pagina corrispondente trovata: prova ad aprire su Google Lens qui sopra.
+                          </p>
+                        ) : (
+                          <ul className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                            {visualResult.matches.map((m) => (
+                              <li
+                                key={m.url}
+                                className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border p-2.5"
+                                style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+                              >
+                                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                  {m.thumbnail && (
+                                    <img
+                                      src={m.thumbnail}
+                                      alt=""
+                                      loading="lazy"
+                                      className="h-11 w-11 shrink-0 rounded border object-cover"
+                                      style={{ borderColor: "var(--line)" }}
+                                    />
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <p className="line-clamp-2 text-xs font-bold leading-snug">
+                                      {m.title}
+                                    </p>
+                                    <div
+                                      className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]"
+                                      style={{ color: "var(--muted)" }}
+                                    >
+                                      <span>{m.source}</span>
+                                      {m.price && (
+                                        <span className="font-bold" style={{ color: "var(--ink)" }}>
+                                          · {m.price}
+                                        </span>
+                                      )}
+                                      <a
+                                        href={m.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 underline"
+                                        style={{ color: "var(--thread)" }}
+                                      >
+                                        Apri <ExternalLink size={10} />
+                                      </a>
+                                    </div>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={importBusy}
+                                  className="btn btn-primary btn-sm shrink-0"
+                                  onClick={() => handleImportFromUrl(m.url, m.title)}
+                                >
+                                  {importBusy ? (
+                                    <Loader2 size={13} className="animate-spin" />
+                                  ) : (
+                                    <Link2 size={13} strokeWidth={1.75} />
+                                  )}
+                                  Usa questo (0 token)
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </section>
@@ -510,6 +871,21 @@ export function ItemEditorDrawer({
                   value={barcodeInput}
                   onChange={(e) => setBarcodeInput(e.target.value)}
                 />
+                {( /^https?:\/\//i.test(barcodeInput.trim()) ||
+                  /^www\./i.test(barcodeInput.trim()) ||
+                  /^\d{8,14}$/.test(barcodeInput.trim().replace(/[\s-]/g, "")) ||
+                  /^(?:ean|isbn|upc)/i.test(barcodeInput.trim())) && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm shrink-0"
+                    disabled={importBusy || !barcodeInput.trim()}
+                    onClick={() => handleImportFromUrl(barcodeInput)}
+                    title="Compila da questo link/barcode senza usare Gemini"
+                  >
+                    {importBusy ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} strokeWidth={1.75} />}
+                    Importa (0 token)
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm shrink-0"
@@ -899,6 +1275,10 @@ export function ItemEditorDrawer({
         setLightbox((prev) => (idx === null || !prev ? null : { ...prev, index: idx }))
       }
       onNotify={onNotify}
+      onVisualSearch={(lp) => {
+        const match = orderedPhotos.find((p) => p.filename === lp.filename);
+        if (match) handleOpenVisualSearch(match);
+      }}
     />
     </>
   );

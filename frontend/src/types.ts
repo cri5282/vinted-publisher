@@ -12,6 +12,7 @@ export interface PhotoItem {
   filename: string;
   url: string;
   thumb_url: string;
+  lens_url?: string;
 }
 
 export interface ListingData {
@@ -213,6 +214,8 @@ export interface OverviewResponse {
     gemini_configured: boolean;
     display: string | null;
     heif_supported: boolean;
+    visual_search_providers?: string[];
+    visual_search_configured?: boolean;
   };
   style: {
     count: number;
@@ -224,6 +227,37 @@ export interface OverviewResponse {
   job: JobRecord | null;
   last_session: SessionInfo | null;
   remote_login: RemoteLoginStatus;
+}
+
+export interface VisualMatch {
+  title: string;
+  url: string;
+  source: string;
+  price: string | null;
+  thumbnail: string | null;
+}
+
+export interface VisualSearchResponse {
+  configured: boolean;
+  available_providers: string[];
+  provider: string | null;
+  best_guesses: string[];
+  entities: { description: string; score?: number | null }[];
+  matches: VisualMatch[];
+  external_urls: {
+    google_lens: string;
+    bing: string;
+    yandex: string;
+  };
+  image_url: string;
+  hint?: string;
+}
+
+export interface ImportUrlResponse {
+  imported: boolean;
+  tokens_used: number;
+  report: BarcodeInfo;
+  item: InventoryItem;
 }
 
 export interface StyleExample {

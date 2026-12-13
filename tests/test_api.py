@@ -722,6 +722,213 @@ def test_barcode_strict_priority_over_qr_and_lot_strings(tmp_path: Path):
     assert "shop.example.com/item/42" in best_qr["query"]
 
 
+def test_visual_search_zero_token_lens_and_url_import(tmp_path: Path, monkeypatch):
+    import vinted_publisher.ai as ai_mod
+    import vinted_publisher.barcode as barcode_mod
+    import vinted_publisher.visual_search as vs_mod
+
+    sync = tmp_path / "sync"
+    item_dir = sync / "senza-etichetta-20261212-100000"
+    item_dir.mkdir(parents=True)
+    # 2000x1600 photo to verify ?web=1 caps at <= 1280px
+    (item_dir / "front.jpg").write_bytes(_make_patterned_jpeg(1, size=(2000, 1600)))
+    state_path = tmp_path / "state.json"
+
+    for env_var in ("GOOGLE_VISION_API_KEY", "SERPAPI_API_KEY", "SEARCHAPI_API_KEY", "PUBLIC_API_BASE_URL"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    # Ensure Gemini is NEVER invoked by Option 1 or Option 2
+    def forbid_ai(*_a, **_kw):
+        raise AssertionError("Gemini non deve essere chiamato per ricerca visiva o import-url (0 token)!")
+
+    monkeypatch.setattr(ai_mod, "analyze_and_generate", forbid_ai)
+    monkeypatch.setattr(barcode_mod, "_research_with_gemini_search", forbid_ai)
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    # 1. Item serialization exposes lens_url and ?web=1 serves <=1280px JPEG
+    it_resp = client.get("/api/items/senza-etichetta-20261212-100000", headers=hdr)
+    assert it_resp.status_code == 200
+    lens_url = it_resp.json()["photos"][0]["lens_url"]
+    assert "web=1" in lens_url
+    web_img_resp = client.get(lens_url)
+    assert web_img_resp.status_code == 200
+    assert web_img_resp.headers["content-type"] == "image/jpeg"
+    with Image.open(io.BytesIO(web_img_resp.content)) as web_im:
+        assert max(web_im.size) <= 1280
+
+    # 2. Option 1 (unconfigured API keys): returns configured=False + valid Google Lens external URL
+    ov_unconf = client.get("/api/overview", headers=hdr).json()
+    assert ov_unconf["config"]["visual_search_configured"] is False
+    assert ov_unconf["config"]["visual_search_providers"] == []
+
+    vs_unconf = client.post(
+        "/api/items/senza-etichetta-20261212-100000/photos/front.jpg/visual-search",
+        headers=hdr,
+    )
+    assert vs_unconf.status_code == 200
+    vs_data = vs_unconf.json()
+    assert vs_data["configured"] is False
+    assert vs_data["external_urls"]["google_lens"].startswith("https://lens.google.com/uploadbyurl?url=")
+    assert "web%3D1" in vs_data["external_urls"]["google_lens"]
+
+    # 3. Option 2A: Google Vision WEB_DETECTION mocked cleanly
+    monkeypatch.setenv("GOOGLE_VISION_API_KEY", "fake-vision-key")
+    ov_conf = client.get("/api/overview", headers=hdr).json()
+    assert ov_conf["config"]["visual_search_configured"] is True
+    assert "google_vision" in ov_conf["config"]["visual_search_providers"]
+
+    class DummyResp:
+        def __init__(self, status_code=200, json_data=None, text="", headers=None):
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 400
+            self._json = json_data
+            self.text = text
+            self.headers = headers or {"content-type": "text/html; charset=utf-8"}
+            self.encoding = "utf-8"
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size=16384):
+            yield self.text.encode("utf-8")
+
+        def close(self):
+            pass
+
+    def fake_vision_post(url, **_kw):
+        assert "vision.googleapis.com" in url
+        return DummyResp(
+            200,
+            json_data={
+                "responses": [
+                    {
+                        "webDetection": {
+                            "bestGuessLabels": [{"label": "French Avenue Carnal Desire"}],
+                            "webEntities": [{"description": "French Avenue", "score": 0.95}],
+                            "pagesWithMatchingImages": [
+                                {
+                                    "url": "https://shop.example.com/p/carnal-desire",
+                                    "pageTitle": "<b>French Avenue</b> Carnal Desire 100ml",
+                                    "fullMatchingImages": [{"url": "https://shop.example.com/img/1.jpg"}],
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(vs_mod.requests, "post", fake_vision_post)
+    vs_gv = client.post(
+        "/api/items/senza-etichetta-20261212-100000/photos/front.jpg/visual-search",
+        headers=hdr,
+    )
+    assert vs_gv.status_code == 200
+    gv_body = vs_gv.json()
+    assert gv_body["configured"] is True
+    assert gv_body["provider"] == "google_vision"
+    assert gv_body["best_guesses"] == ["French Avenue Carnal Desire"]
+    assert gv_body["matches"][0]["title"] == "French Avenue Carnal Desire 100ml"
+    assert gv_body["matches"][0]["url"] == "https://shop.example.com/p/carnal-desire"
+
+    # 4. Option 2B: SerpApi Google Lens mocked cleanly with PUBLIC_API_BASE_URL
+    monkeypatch.setenv("SERPAPI_API_KEY", "fake-serp-key")
+    monkeypatch.setenv("PUBLIC_API_BASE_URL", "https://oracle.example.ts.net")
+
+    def fake_serpapi_get(url, params=None, **_kw):
+        assert "serpapi.com" in url
+        assert params["url"].startswith("https://oracle.example.ts.net/api/media/photo/")
+        return DummyResp(
+            200,
+            json_data={
+                "knowledge_graph": {"title": "Carnal Desire Extrait de Parfum"},
+                "visual_matches": [
+                    {
+                        "title": "French Avenue Carnal Desire Extrait 100 ml",
+                        "link": "https://parfum.example.it/carnal-desire",
+                        "source": "parfum.example.it",
+                        "price": {"value": "55,00 €", "extracted_value": 55.0},
+                        "thumbnail": "https://parfum.example.it/thumb.jpg",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(vs_mod.requests, "get", fake_serpapi_get)
+    vs_serp = client.post(
+        "/api/items/senza-etichetta-20261212-100000/photos/front.jpg/visual-search",
+        headers=hdr,
+        json={"provider": "serpapi"},
+    )
+    assert vs_serp.status_code == 200
+    serp_body = vs_serp.json()
+    assert serp_body["provider"] == "serpapi"
+    assert "Carnal Desire Extrait de Parfum" in serp_body["best_guesses"]
+    assert serp_body["matches"][0]["price"] == "55,00 €"
+
+    # 5. 0-token import-url from JSON-LD product page + HTML cleanup + user footer
+    html_page = """
+    <html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "Carnal Desire Extrait de Parfum",
+        "brand": {"@type": "Brand", "name": "French Avenue"},
+        "description": "<p>Profumo <b>orientale</b> speziato in flacone da 100ml.</p>",
+        "color": "Rosso",
+        "material": "Vetro",
+        "size": "100 ml",
+        "category": "Profumi",
+        "offers": {"@type": "AggregateOffer", "priceCurrency": "EUR", "lowPrice": "50.00"}
+      }
+      </script>
+    </head><body></body></html>
+    """
+    monkeypatch.setattr(barcode_mod, "_is_safe_public_url", lambda _u: True)
+    monkeypatch.setattr(barcode_mod.requests, "get", lambda *_a, **_kw: DummyResp(200, text=html_page))
+
+    imp = client.post(
+        "/api/items/senza-etichetta-20261212-100000/import-url",
+        headers=hdr,
+        json={"url": "https://shop.example.com/p/carnal-desire"},
+    )
+    assert imp.status_code == 200
+    imp_body = imp.json()
+    assert imp_body["imported"] is True
+    assert imp_body["tokens_used"] == 0
+    item_out = imp_body["item"]
+    assert item_out["status"] == "analyzed"
+    ld = item_out["listing_data"]
+    assert ld["brand"] == "French Avenue"
+    assert "Carnal Desire" in ld["title"]
+    assert ld["size"] == "100 ml"
+    assert ld["color"] == "Rosso"
+    assert ld["material"] == "Vetro"
+    assert ld["product_type"] == "cosmetica"
+    assert ld["price"] == 30.0  # 50.00 EUR * 0.60 ("Ottime condizioni")
+    assert "<p>" not in ld["description"] and "<b>" not in ld["description"]
+    assert "Profumo orientale speziato" in ld["description"]
+    assert "Spedizione rapida" in ld["description"]
+
+    # 6. 0-token import-url title_hint fallback when remote site blocks HTML fetch (HTTP 403)
+    monkeypatch.setattr(barcode_mod.requests, "get", lambda *_a, **_kw: DummyResp(403, text="Forbidden"))
+    imp_fb = client.post(
+        "/api/items/senza-etichetta-20261212-100000/import-url",
+        headers=hdr,
+        json={
+            "url": "https://blocked.example.com/item/123",
+            "title_hint": "Lattafa Dynasty Eau de Parfum 100 ml",
+        },
+    )
+    assert imp_fb.status_code == 200
+    assert "Lattafa Dynasty" in imp_fb.json()["item"]["listing_data"]["title"]
+
+
+
 
 
 

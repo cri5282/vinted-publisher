@@ -1,16 +1,19 @@
 import type {
   HealthResponse,
+  ImportUrlResponse,
   InventoryItem,
   JobEvent,
   JobRecord,
   JobSnapshot,
   ListingData,
   OverviewResponse,
+  PhotoItem,
   RemoteLoginStatus,
   ServerConfig,
   SessionInfo,
   StyleResponse,
   TemplatesConfig,
+  VisualSearchResponse,
   WatcherStatus,
 } from "./types";
 
@@ -107,6 +110,33 @@ export async function downloadMediaFile(
   } finally {
     window.setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
   }
+}
+
+export function buildVisualSearchExternalUrl(
+  config: ServerConfig,
+  photo: Pick<PhotoItem, "url" | "lens_url">,
+  engine: "google_lens" | "bing" | "yandex" = "google_lens",
+): string {
+  let raw = resolveMediaUrl(config, photo.lens_url || photo.url);
+  if (!raw) return "";
+  if (typeof window !== "undefined" && !raw.startsWith("http://") && !raw.startsWith("https://")) {
+    raw = new URL(raw, window.location.origin).href;
+  }
+  const encoded = encodeURIComponent(raw);
+  if (engine === "bing") {
+    return `https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:${encoded}`;
+  }
+  if (engine === "yandex") {
+    return `https://yandex.com/images/search?rpt=imageview&url=${encoded}`;
+  }
+  return `https://lens.google.com/uploadbyurl?url=${encoded}`;
+}
+
+export function buildGoogleLensUrl(
+  config: ServerConfig,
+  photo: Pick<PhotoItem, "url" | "lens_url">,
+): string {
+  return buildVisualSearchExternalUrl(config, photo, "google_lens");
 }
 
 export function isHostedRemotely(): boolean {
@@ -293,6 +323,43 @@ export const api = {
       {
         method: "POST",
         body: JSON.stringify({ ...payload, query: payload.barcode }),
+      },
+    ),
+  visualSearchPhoto: (
+    cfg: ServerConfig,
+    folder: string,
+    filename: string,
+    provider?: string | null,
+  ) =>
+    request<VisualSearchResponse>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/photos/${encodeURIComponent(filename)}/visual-search`,
+      {
+        method: "POST",
+        body: JSON.stringify({ provider: provider ?? null }),
+      },
+    ),
+  importFromUrl: (
+    cfg: ServerConfig,
+    folder: string,
+    payload: {
+      url: string;
+      title_hint?: string | null;
+      product_type?: string | null;
+      overwrite_fields?: boolean;
+    },
+  ) =>
+    request<ImportUrlResponse>(
+      cfg,
+      `/api/items/${encodeURIComponent(folder)}/import-url`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          url: payload.url,
+          title_hint: payload.title_hint ?? null,
+          product_type: payload.product_type ?? null,
+          overwrite_fields: payload.overwrite_fields ?? true,
+        }),
       },
     ),
   getCurrentJob: (cfg: ServerConfig) => request<JobSnapshot>(cfg, "/api/jobs/current"),

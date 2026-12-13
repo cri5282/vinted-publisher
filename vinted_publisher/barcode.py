@@ -265,7 +265,11 @@ def _lookup_qr_url(url: str, report: dict[str, Any]):
                 return
             r = requests.get(
                 current,
-                headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"},
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml",
+                    "Accept-Language": "it-IT,it;q=0.9,en;q=0.8",
+                },
                 timeout=8,
                 allow_redirects=False,
                 stream=True,
@@ -334,15 +338,41 @@ def _lookup_qr_url(url: str, report: dict[str, Any]):
                 if sku and not report["model"]:
                     report["model"] = str(sku).strip()
                 if node.get("description") and not report["summary"]:
-                    report["summary"] = html.unescape(str(node["description"])).strip()[:600]
-                    extracted_any = True
+                    raw_desc = html.unescape(str(node["description"]))
+                    clean_desc = re.sub(r"<[^>]+>", " ", raw_desc)
+                    clean_desc = re.sub(r"\s+", " ", clean_desc).strip()
+                    if clean_desc:
+                        report["summary"] = clean_desc[:600]
+                        extracted_any = True
+                cat_val = node.get("category")
+                if isinstance(cat_val, list):
+                    cat_val = " > ".join(str(x).strip() for x in cat_val if x)
+                if cat_val and not report["category_hint"]:
+                    report["category_hint"] = html.unescape(str(cat_val)).strip()[:120]
+                for field_key, label in (
+                    ("color", "Colore"),
+                    ("material", "Materiale"),
+                    ("size", "Formato/Taglia"),
+                ):
+                    fval = node.get(field_key)
+                    if isinstance(fval, dict):
+                        fval = fval.get("name")
+                    elif isinstance(fval, list):
+                        fval = ", ".join(str(x).strip() for x in fval if x)
+                    if fval:
+                        fstr = html.unescape(str(fval)).strip()
+                        if fstr:
+                            spec_line = f"{label}: {fstr}"
+                            if spec_line not in report["specs"]:
+                                report["specs"].append(spec_line)
                 offers = node.get("offers")
                 if isinstance(offers, list) and offers:
                     offers = offers[0]
                 if isinstance(offers, dict):
-                    if offers.get("priceCurrency") == "EUR" and offers.get("price") and report["retail_price_eur"] is None:
+                    raw_price = offers.get("price") or offers.get("lowPrice")
+                    if offers.get("priceCurrency") == "EUR" and raw_price and report["retail_price_eur"] is None:
                         try:
-                            report["retail_price_eur"] = round(float(str(offers["price"]).replace(",", ".")), 2)
+                            report["retail_price_eur"] = round(float(str(raw_price).replace(",", ".")), 2)
                         except ValueError:
                             pass
                 gtin = node.get("gtin13") or node.get("gtin") or node.get("gtin12") or node.get("isbn")

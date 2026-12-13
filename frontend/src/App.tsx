@@ -699,6 +699,7 @@ export function App() {
         }}
         config={config}
         templates={templates}
+        visualSearchProviders={overview?.config.visual_search_providers ?? []}
         busy={job?.status === "running"}
         onUpdated={(updated) => {
           setItems((prev) => {
