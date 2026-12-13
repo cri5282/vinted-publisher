@@ -1,4 +1,4 @@
-import type { InventoryItem, PhotoItem } from "./types";
+import type { InventoryItem, ListingData, PhotoItem } from "./types";
 
 export const VINTED_CONDITIONS = [
   "Nuovo con cartellino",
@@ -51,4 +51,31 @@ export function orderedItemPhotos(item: InventoryItem): PhotoItem[] {
 
 export function isHttpUrl(val: string | null | undefined): boolean {
   return Boolean(val && (val.startsWith("http://") || val.startsWith("https://")));
+}
+
+/** Campi che Vinted rifiuta sempre se mancanti (stesse regole di vinted_form.preflight_errors). */
+export function missingVintedFields(
+  ld: ListingData | null | undefined,
+  photoCount: number,
+): string[] {
+  const missing: string[] = [];
+  if (photoCount < 1) missing.push("foto");
+  if (!ld) return [...missing, "dati annuncio"];
+  if ((ld.title || "").trim().length < 5) missing.push("titolo");
+  if ((ld.description || "").trim().length < 5) missing.push("descrizione");
+  if (!(ld.category_path || []).some((p) => p && p.trim())) missing.push("categoria");
+  if (!(ld.condition || "").trim()) missing.push("condizioni");
+  if (!(Number(ld.price) >= 1)) missing.push("prezzo (min 1 €)");
+  return missing;
+}
+
+/** Campi richiesti da Vinted solo per alcune categorie (moda): avviso non bloccante. */
+export function recommendedVintedFields(ld: ListingData | null | undefined): string[] {
+  if (!ld) return [];
+  const isFashion = /donna|uomo|bambin/i.test((ld.category_path || [])[0] || "");
+  const out: string[] = [];
+  if (isFashion && !(ld.brand || "").trim()) out.push("marca");
+  if (isFashion && !(ld.size || "").trim()) out.push("taglia");
+  if (isFashion && !(ld.color || "").trim()) out.push("colore");
+  return out;
 }

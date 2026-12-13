@@ -254,6 +254,8 @@ def publish(auto_publish: bool):
                 price=ld.price,
                 photos=photos,
                 draft=draft,
+                material=ld.material,
+                gender=ld.gender,
             )
             status = Status.DRAFT if draft else Status.PUBLISHED
             state.mark(folder, status, listing_data=ld, listing_id=result)

@@ -447,8 +447,21 @@ class JobManager:
                 state="work",
                 message="Compilazione bozza su Vinted..." if draft else "Pubblicazione su Vinted...",
             )
+            shot_path = draft_screenshot_path(folder)
+
+            def step_cb(msg: str, _idx=idx, _folder=folder, _ld=ld):
+                self._emit(
+                    "publish_item",
+                    index=_idx,
+                    total=total,
+                    folder=_folder,
+                    title=_ld.title,
+                    price=_ld.price,
+                    state="work",
+                    message=msg,
+                )
+
             try:
-                shot_path = draft_screenshot_path(folder) if draft else None
                 res = browser.create_listing(
                     domain=domain,
                     title=ld.title,
@@ -462,8 +475,18 @@ class JobManager:
                     photos=photos,
                     draft=draft,
                     headed=browser.default_headed(),
-                    screenshot_path=shot_path,
+                    screenshot_path=shot_path if draft else None,
+                    material=ld.material,
+                    gender=ld.gender,
+                    error_screenshot_path=shot_path,
+                    progress_cb=step_cb,
                 )
+                if not draft:
+                    # Drop stale error/draft screenshots once the listing is really online
+                    try:
+                        shot_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 new_status = Status.DRAFT if draft else Status.PUBLISHED
                 state.reload()
                 state.mark(folder, new_status, listing_data=ld, listing_id=res)
@@ -484,7 +507,16 @@ class JobManager:
                 results.append({"folder": folder, "status": new_status.value, "listing_id": res})
             except Exception as e:
                 errors += 1
-                self._emit("publish_item", index=idx, total=total, folder=folder, title=ld.title, state="err", message=str(e))
+                self._emit(
+                    "publish_item",
+                    index=idx,
+                    total=total,
+                    folder=folder,
+                    title=ld.title,
+                    state="err",
+                    message=str(e),
+                    has_screenshot=shot_path.exists(),
+                )
                 results.append({"folder": folder, "status": "error", "error": str(e)})
 
             if idx < total and not self._cancel_event.is_set():

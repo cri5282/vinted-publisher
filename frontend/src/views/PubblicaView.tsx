@@ -18,7 +18,13 @@ import type {
   OverviewResponse,
   ServerConfig,
 } from "../types";
-import { formatEuro, isHttpUrl, orderedItemPhotos } from "../utils";
+import {
+  formatEuro,
+  isHttpUrl,
+  missingVintedFields,
+  orderedItemPhotos,
+  recommendedVintedFields,
+} from "../utils";
 
 interface PubblicaViewProps {
   config: ServerConfig;
@@ -283,6 +289,42 @@ export function PubblicaView({
                         </>
                       )}
                     </p>
+                    {entry.state === "err" && (
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {(() => {
+                          const it = items.find((i) => i.folder === entry.folder);
+                          return (
+                            <>
+                              {it?.draft_screenshot_url && (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  onClick={() =>
+                                    setLightboxPhoto({
+                                      url: it.draft_screenshot_url!,
+                                      filename: `errore-${entry.folder}.png`,
+                                      caption: `Modulo Vinted al momento dell'errore — ${entry.title}`,
+                                    })
+                                  }
+                                >
+                                  <Eye size={14} strokeWidth={1.75} />
+                                  Vedi modulo
+                                </button>
+                              )}
+                              {it && (
+                                <button
+                                  type="button"
+                                  className="btn btn-subtle btn-sm"
+                                  onClick={() => onSelectItem(it)}
+                                >
+                                  Correggi campi
+                                </button>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -371,10 +413,32 @@ export function PubblicaView({
                           </span>
                         </div>
                         <p className="mt-0.5 truncate text-xs" style={{ color: "var(--muted)" }}>
-                          {[ld?.brand, ld?.size, ld?.condition, `${item.photo_count} foto`]
+                          {[
+                            (ld?.category_path || []).join(" › "),
+                            ld?.brand,
+                            ld?.size,
+                            ld?.condition,
+                            ld?.color,
+                            `${item.photo_count} foto`,
+                          ]
                             .filter(Boolean)
                             .join(" · ")}
                         </p>
+                        {(() => {
+                          const missing = missingVintedFields(ld, item.photo_count);
+                          const rec = recommendedVintedFields(ld);
+                          if (!missing.length && !rec.length) return null;
+                          return (
+                            <p
+                              className="mt-1 text-xs font-bold"
+                              style={{ color: missing.length ? "var(--err)" : "var(--warn, #d9a441)" }}
+                            >
+                              {missing.length
+                                ? `Obbligatori mancanti: ${missing.join(", ")} — clicca Modifica`
+                                : `Potrebbero servire per questa categoria: ${rec.join(", ")}`}
+                            </p>
+                          );
+                        })()}
                       </div>
                       <button
                         type="button"

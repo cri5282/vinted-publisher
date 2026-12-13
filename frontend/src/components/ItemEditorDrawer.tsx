@@ -1180,7 +1180,18 @@ export function ItemEditorDrawer({
                     value={form.color}
                     onChange={(e) => setForm((f) => ({ ...f, color: e.target.value }))}
                     placeholder="es. Blu, Nero, Beige"
+                    list="vinted-colors"
                   />
+                  <datalist id="vinted-colors">
+                    {[
+                      "Nero", "Bianco", "Grigio", "Beige", "Marrone", "Blu", "Azzurro", "Blu marino",
+                      "Rosso", "Bordeaux", "Rosa", "Fucsia", "Viola", "Lilla", "Verde", "Verde scuro",
+                      "Menta", "Cachi", "Giallo", "Senape", "Arancione", "Albicocca", "Corallo",
+                      "Turchese", "Panna", "Argento", "Oro", "Multicolore",
+                    ].map((c) => (
+                      <option key={c} value={c} />
+                    ))}
+                  </datalist>
                 </div>
                 <div>
                   <label className="field-label" htmlFor="ed-material">

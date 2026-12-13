@@ -677,14 +677,282 @@ def fetch_listings(
 
 # --- Create a new listing ---
 
-async def _type_slow(page: Page, selector: str, text: str):
-    el = page.locator(selector).first
-    await el.click()
-    _delay(0.3, 0.6)
-    await el.fill("")
-    for ch in text:
-        await el.type(ch, delay=random.randint(30, 90))
-    _delay(0.5, 1)
+from .vinted_form import (  # noqa: E402
+    MAX_PHOTOS,
+    NO_BRAND_LABELS,
+    ONE_SIZE_LABELS,
+    category_queries,
+    condition_pattern,
+    norm,
+    preflight_errors,
+    resolve_colors,
+    resolve_options,
+    score_category,
+    size_candidates,
+)
+
+PRICE_SELECTOR = '[data-testid="price-input--input"], input#price, input[name="price"]'
+SAVE_SELECTOR = '[data-testid="upload-form-save-button"], button[type="submit"]:has-text("Carica"), button[type="submit"]:has-text("Aggiungi")'
+PHOTO_INPUT_SELECTOR = '[data-testid="add-photos-input"], input[type="file"]'
+COLOR_OPTION_SELECTOR = '[role="checkbox"][data-testid^="filter-grid-option"], [role="checkbox"][id^="color-"]'
+MATERIAL_OPTION_SELECTOR = '[role="checkbox"][id^="material-"]'
+
+
+class ListingFormError(RuntimeError):
+    """Raised with a user-readable Italian message about which Vinted field failed."""
+
+
+async def _collect_options(page: Page, selector: str) -> list[dict[str, str]]:
+    return await page.evaluate(
+        """(sel) => [...document.querySelectorAll(sel)]
+            .filter(e => e.offsetParent !== null || e.getClientRects().length)
+            .map(e => ({ id: e.id || '', text: (e.innerText || e.textContent || '').trim() }))""",
+        selector,
+    )
+
+
+async def _field_value(page: Page, selector: str) -> str:
+    loc = page.locator(selector).first
+    if not await loc.count():
+        return ""
+    try:
+        return (await loc.input_value(timeout=2000) or "").strip()
+    except Exception:
+        try:
+            return (await loc.inner_text(timeout=2000) or "").strip()
+        except Exception:
+            return ""
+
+
+async def _dismiss_dropdown(page: Page):
+    try:
+        await page.keyboard.press("Escape")
+    except Exception:
+        pass
+    await asyncio.sleep(0.4)
+    try:
+        await _close_modals(page)
+    except Exception:
+        pass
+
+
+async def _select_category(page: Page, category_path: list[str], gender: str, title: str) -> str:
+    trigger = page.locator("#category")
+    await trigger.wait_for(state="visible", timeout=15000)
+    await trigger.click()
+    await asyncio.sleep(1.5)
+
+    best: tuple[float, str, str] | None = None  # (score, id, text)
+
+    def consider(opts: list[dict[str, str]], bonus: float = 0.0):
+        nonlocal best
+        for o in opts:
+            if not o.get("id"):
+                continue
+            s = score_category(o["text"], category_path, gender) + bonus
+            if best is None or s > best[0]:
+                best = (s, o["id"], o["text"])
+
+    # 1) Vinted's own suggestions (computed from photos + title) — slight bonus, they are leaf categories
+    consider(await _collect_options(page, '[id^="catalog-suggestion-"]'), bonus=0.25)
+
+    # 2) Search box results
+    search = page.locator("#catalog-search-input")
+    if await search.count():
+        for q in category_queries(category_path, title):
+            await search.fill(q)
+            await asyncio.sleep(2)
+            consider(await _collect_options(page, '[id^="catalog-search-"][id$="-result"]'))
+            if best and best[0] >= 3.0:
+                break
+
+    if best and best[0] > 0.5:
+        await page.locator(f'[id="{best[1]}"]').first.click(timeout=5000)
+        await asyncio.sleep(1.5)
+    else:
+        # 3) Manual tree navigation by exact level names
+        if await search.count():
+            await search.fill("")
+            await asyncio.sleep(1)
+        navigated = False
+        for level in [p for p in category_path if p and p.strip()]:
+            opt = page.locator('[id^="catalog-"]:not([id^="catalog-search"]):not([id^="catalog-suggestion"])').filter(
+                has_text=re.compile(r"^\s*" + re.escape(level.strip()) + r"\s*$", re.I)
+            )
+            if await opt.count():
+                await opt.first.click(timeout=5000)
+                navigated = True
+                await asyncio.sleep(1.2)
+            else:
+                break
+        if not navigated:
+            sugg = page.locator('[id^="catalog-suggestion-"]')
+            if await sugg.count():
+                await sugg.first.click(timeout=5000)
+                await asyncio.sleep(1.5)
+
+    value = await _field_value(page, "#category")
+    if not value:
+        await _dismiss_dropdown(page)
+        value = await _field_value(page, "#category")
+    if not value:
+        raise ListingFormError(
+            f"categoria '{' > '.join(category_path)}' non trovata su Vinted: correggila nell'editor "
+            "(usa i nomi delle categorie Vinted, es. 'Uomo > Abbigliamento > Magliette e t-shirt')"
+        )
+    return value
+
+
+async def _select_brand(page: Page, brand: str) -> str:
+    trigger = page.locator("#brand")
+    if not await trigger.count():
+        return ""
+    await trigger.click()
+    await asyncio.sleep(1)
+    search = page.locator("#brand-search-input")
+    brand_sel = '[id^="brand-"]:not(#brand-search-input)'
+
+    async def try_query(q: str, exact_only: bool) -> bool:
+        if await search.count():
+            await search.fill(q)
+            await asyncio.sleep(1.8)
+        opts = [o for o in await _collect_options(page, brand_sel) if o["id"] and o["text"]]
+        target = norm(q)
+        pick = next((o for o in opts if norm(o["text"].split("\n")[0]) == target), None)
+        if not pick and not exact_only:
+            pick = next((o for o in opts if norm(o["text"].split("\n")[0]).startswith(target)), None)
+        if pick:
+            await page.locator(f'[id="{pick["id"]}"]').first.click(timeout=5000)
+            await asyncio.sleep(1)
+            return True
+        if not exact_only:
+            # "Usa 'xyz' come marca" custom-brand entry offered by Vinted for unknown brands
+            custom = page.get_by_text(re.compile(r"(usa|aggiungi|utilizza).{0,12}" + re.escape(q), re.I))
+            if await custom.count():
+                await custom.first.click(timeout=5000)
+                await asyncio.sleep(1)
+                return True
+        return False
+
+    picked = False
+    if brand.strip():
+        picked = await try_query(brand.strip(), exact_only=False)
+    if not picked:
+        for label in NO_BRAND_LABELS:
+            if await try_query(label, exact_only=True):
+                picked = True
+                break
+    if not picked:
+        await _dismiss_dropdown(page)
+    return await _field_value(page, "#brand")
+
+
+async def _select_size_field(page: Page, size: str):
+    trigger = page.locator("#size")
+    if not await trigger.count():
+        return ""
+    await trigger.click()
+    await asyncio.sleep(1)
+    last_err: Exception | None = None
+    for cand in size_candidates(size) + ONE_SIZE_LABELS:
+        try:
+            await _select_size(page, cand)
+            last_err = None
+            break
+        except Exception as e:  # try next candidate
+            last_err = e
+    await _dismiss_dropdown(page)
+    value = await _field_value(page, "#size")
+    if not value:
+        detail = f" ({last_err})" if last_err else ""
+        raise ListingFormError(
+            f"taglia obbligatoria per questa categoria: '{size or 'vuota'}' non trovata{detail}. Correggila nell'editor"
+        )
+    return value
+
+
+async def _select_condition(page: Page, condition: str) -> str:
+    trigger = page.locator("#condition")
+    if not await trigger.count():
+        return ""
+    pattern = condition_pattern(condition)
+    if not pattern:
+        raise ListingFormError("condizioni mancanti: impostale nell'editor")
+    await trigger.click()
+    await asyncio.sleep(1)
+    radios = page.locator('[role="radio"][id^="condition-"]')
+    try:
+        await radios.first.wait_for(timeout=8000)
+    except Exception:
+        radios = page.locator('[role="radio"]')
+    opt = radios.filter(has_text=pattern)
+    if not await opt.count():
+        labels = [o["text"].split("\n")[0] for o in await _collect_options(page, '[role="radio"]')]
+        await _dismiss_dropdown(page)
+        raise ListingFormError(f"condizione '{condition}' non disponibile (opzioni Vinted: {labels})")
+    await opt.first.click(timeout=5000)
+    await asyncio.sleep(1.2)
+    await _dismiss_dropdown(page)
+    return await _field_value(page, "#condition")
+
+
+async def _select_colors(page: Page, color: str) -> str:
+    trigger = page.locator("#color")
+    if not await trigger.count():
+        return ""
+    if color.strip():
+        await trigger.click()
+        await asyncio.sleep(1)
+        opts = await _collect_options(page, COLOR_OPTION_SELECTOR)
+        labels = [o["text"].split("\n")[0].strip() for o in opts]
+        wanted = resolve_colors(color, labels)
+        if wanted:
+            try:
+                await _set_checked(page, COLOR_OPTION_SELECTOR, wanted)
+            except Exception:
+                pass
+        await _dismiss_dropdown(page)
+    value = await _field_value(page, "#color")
+    if not value:
+        raise ListingFormError(
+            f"colore obbligatorio per questa categoria: '{color or 'vuoto'}' non riconosciuto. "
+            "Usa un colore Vinted (es. Nero, Bianco, Blu, Azzurro, Grigio, Beige...)"
+        )
+    return value
+
+
+async def _select_material(page: Page, material: str):
+    trigger = page.locator("#material")
+    if not material.strip() or not await trigger.count():
+        return
+    try:
+        await trigger.click()
+        await asyncio.sleep(1)
+        opts = await _collect_options(page, MATERIAL_OPTION_SELECTOR)
+        labels = [o["text"].split("\n")[0].strip() for o in opts]
+        wanted = resolve_options(material, labels, limit=3)
+        if wanted:
+            await _set_checked(page, MATERIAL_OPTION_SELECTOR, wanted)
+    except Exception:
+        pass
+    await _dismiss_dropdown(page)
+
+
+async def _form_errors(page: Page) -> list[str]:
+    try:
+        errors = await page.evaluate(
+            """() => [...document.querySelectorAll(
+                'main [class*="validation" i], main [class*="error" i], main [role="alert"], [class*="Input__note--warning"], [class*="Cell__body"] [class*="warning" i]')]
+                .map(e => e.innerText.trim()).filter(t => t && t.length < 200)"""
+        )
+        return sorted(set(errors))
+    except Exception:
+        return []
+
+
+def _short_error(e: Exception) -> str:
+    msg = str(e).strip().split("\n")[0]
+    return msg[:300]
 
 
 async def _create_listing(
@@ -701,125 +969,131 @@ async def _create_listing(
     draft: bool,
     headed: bool | None = None,
     screenshot_path: Path | None = None,
+    material: str = "",
+    gender: str = "",
+    error_screenshot_path: Path | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> str | None:
+    missing = preflight_errors(
+        title=title,
+        description=description,
+        category_path=category_path,
+        condition=condition,
+        price=price,
+        photo_count=len(photos),
+    )
+    if missing:
+        raise ListingFormError("Campi obbligatori mancanti per Vinted: " + ", ".join(missing) + ". Completali nell'editor.")
+
     use_headed = default_headed() if headed is None else headed
-    compatible_photos = [ensure_jpeg_compatible(p) for p in photos]
+    compatible_photos = [ensure_jpeg_compatible(p) for p in photos][:MAX_PHOTOS]
+
+    def step_msg(msg: str):
+        if progress_cb:
+            try:
+                progress_cb(msg)
+            except Exception:
+                pass
 
     async with async_playwright() as pw:
         ctx = await _get_context(pw, headed=use_headed)
         page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+        step = "login"
+        try:
+            if not await _is_logged_in(page, domain):
+                raise ListingFormError("Non sei loggato su Vinted: rifai il login dalla tab Server")
 
-        if not await _is_logged_in(page, domain):
-            await ctx.close()
-            raise RuntimeError("Non sei loggato. Esegui prima: vinted login")
-
-        await page.goto(f"https://www.{domain}/items/new", wait_until="domcontentloaded")
-        await _accept_cookies(page)
-        _delay(2, 4)
-
-        # --- Photos ---
-        file_input = page.locator('input[type="file"]').first
-        await file_input.set_input_files([str(p) for p in compatible_photos])
-        _delay(3, 5)
-
-        # --- Title ---
-        title_input = page.locator('#title, [data-testid*="title"] input, input[name="title"]').first
-        await title_input.click()
-        await title_input.fill(title)
-        _delay(1, 2)
-
-        # --- Description ---
-        desc_input = page.locator('#description, [data-testid*="description"] textarea, textarea[name="description"]').first
-        await desc_input.click()
-        await desc_input.fill(description)
-        _delay(1, 2)
-
-        # --- Category ---
-        if category_path:
+            step = "apertura modulo"
+            await page.goto(f"https://www.{domain}/items/new", wait_until="domcontentloaded")
+            await _accept_cookies(page)
             try:
-                cat_btn = page.locator('[data-testid*="category"], button:has-text("Categoria"), [class*="category"] button, #category').first
-                await cat_btn.click()
-                _delay(1, 2)
-                for level in category_path:
-                    opt = page.get_by_text(level, exact=False).first
-                    await opt.click()
-                    _delay(0.8, 1.5)
+                await page.locator("#title").first.wait_for(state="visible", timeout=25000)
+            except Exception:
+                raise ListingFormError(
+                    f"il modulo 'Vendi' di Vinted non si è caricato (pagina: {page.url}). "
+                    "Potrebbe servire una verifica/login: controlla dalla tab Server"
+                )
+            await _close_modals(page)
+
+            step = "foto"
+            step_msg(f"Caricamento {len(compatible_photos)} foto...")
+            await page.locator(PHOTO_INPUT_SELECTOR).first.set_input_files([str(p) for p in compatible_photos])
+            await asyncio.sleep(min(4 + 1.5 * len(compatible_photos), 30))
+
+            step = "titolo"
+            await page.locator("#title").first.fill(title.strip())
+            await asyncio.sleep(random.uniform(0.6, 1.2))
+
+            step = "descrizione"
+            await page.locator("#description").first.fill(description.strip())
+            await asyncio.sleep(random.uniform(1, 2))
+
+            step = "categoria"
+            step_msg("Selezione categoria...")
+            cat_value = await _select_category(page, category_path, gender, title)
+            await asyncio.sleep(1.5)
+            await _close_modals(page)
+
+            step = "marca"
+            step_msg(f"Categoria: {cat_value} — compilo marca, taglia, condizioni...")
+            await _select_brand(page, brand or "")
+
+            step = "taglia"
+            await _select_size_field(page, size or "")
+
+            step = "condizioni"
+            await _select_condition(page, condition)
+
+            step = "colore"
+            await _select_colors(page, color or "")
+
+            step = "materiale"
+            await _select_material(page, material or "")
+
+            step = "prezzo"
+            price_input = page.locator(PRICE_SELECTOR).first
+            await price_input.scroll_into_view_if_needed(timeout=10000)
+            await price_input.fill(f"{float(price):.2f}".replace(".", ","))
+            await asyncio.sleep(1)
+            await _close_modals(page)
+
+            if draft:
+                step = "screenshot bozza"
+                target_shot = screenshot_path or (Path.home() / ".vinted-publisher" / "last-draft-screenshot.png")
+                target_shot.parent.mkdir(parents=True, exist_ok=True)
+                await page.screenshot(path=str(target_shot), full_page=True)
+                return f"DRAFT — screenshot salvato: {target_shot}"
+
+            step = "pubblicazione"
+            step_msg("Invio annuncio a Vinted...")
+            await page.locator(SAVE_SELECTOR).first.click(timeout=10000)
+            try:
+                await page.wait_for_url(lambda u: "/items/new" not in u, timeout=45000)
+            except Exception:
+                errors = await _form_errors(page)
+                raise ListingFormError(
+                    "Vinted non ha accettato l'annuncio. Campi segnalati: "
+                    + ("; ".join(errors) if errors else "nessun messaggio visibile (vedi screenshot)")
+                )
+            await asyncio.sleep(2)
+            return page.url
+        except Exception as e:
+            shot_note = ""
+            if error_screenshot_path:
+                try:
+                    error_screenshot_path.parent.mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(path=str(error_screenshot_path), full_page=True)
+                    shot_note = " — screenshot del modulo salvato nell'articolo"
+                except Exception:
+                    pass
+            if isinstance(e, ListingFormError):
+                raise ListingFormError(f"[{step}] {e}{shot_note}") from e
+            raise ListingFormError(f"[{step}] errore Vinted: {_short_error(e)}{shot_note}") from e
+        finally:
+            try:
+                await ctx.close()
             except Exception:
                 pass
-
-        # --- Brand ---
-        if brand:
-            try:
-                brand_input = page.locator('[data-testid*="brand"] input, input[name="brand"], #brand').first
-                await brand_input.click()
-                await brand_input.fill(brand)
-                _delay(1, 2)
-                suggestion = page.locator('[data-testid*="suggestion"], [class*="Suggestion"], [role="option"]').first
-                if await suggestion.is_visible(timeout=3000):
-                    await suggestion.click()
-                    _delay(0.5, 1)
-            except Exception:
-                pass
-
-        # --- Size ---
-        if size:
-            try:
-                size_btn = page.locator('[data-testid*="size"], button:has-text("Taglia"), #size').first
-                await size_btn.click()
-                _delay(1, 2)
-                size_opt = page.get_by_text(size, exact=True).first
-                await size_opt.click()
-                _delay(0.5, 1)
-            except Exception:
-                pass
-
-        # --- Condition ---
-        if condition:
-            try:
-                cond_btn = page.locator('[data-testid*="status"], button:has-text("Condizione"), #status').first
-                await cond_btn.click()
-                _delay(0.5, 1)
-                cond_opt = page.get_by_text(condition, exact=False).first
-                await cond_opt.click()
-                _delay(0.5, 1)
-            except Exception:
-                pass
-
-        # --- Color ---
-        if color:
-            try:
-                color_btn = page.locator('[data-testid*="color"], button:has-text("Colore"), #color').first
-                await color_btn.click()
-                _delay(0.5, 1)
-                color_opt = page.get_by_text(color, exact=False).first
-                await color_opt.click()
-                _delay(0.5, 1)
-            except Exception:
-                pass
-
-        # --- Price ---
-        price_input = page.locator('#price, [data-testid*="price"] input, input[name="price"]').first
-        await price_input.click()
-        await price_input.fill(str(price))
-        _delay(1, 2)
-
-        # --- Submit ---
-        # ponytail: Vinted has no official draft endpoint; "draft" = we stop before clicking submit
-        if draft:
-            target_shot = screenshot_path or (Path.home() / ".vinted-publisher" / "last-draft-screenshot.png")
-            target_shot.parent.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(target_shot), full_page=True)
-            await ctx.close()
-            return f"DRAFT — screenshot salvato: {target_shot}"
-
-        submit_btn = page.locator('button[type="submit"]:has-text("Aggiungi"), button:has-text("Carica"), [data-testid*="submit"]').first
-        await submit_btn.click()
-        _delay(3, 6)
-
-        # Try to get listing URL
-        listing_url = page.url if "/items/" in page.url else None
-        await ctx.close()
-        return listing_url
 
 
 def create_listing(
@@ -836,6 +1110,10 @@ def create_listing(
     draft: bool = True,
     headed: bool | None = None,
     screenshot_path: Path | None = None,
+    material: str = "",
+    gender: str = "",
+    error_screenshot_path: Path | None = None,
+    progress_cb: Callable[[str], None] | None = None,
 ) -> str | None:
     return asyncio.run(_create_listing(
         domain,
@@ -851,5 +1129,8 @@ def create_listing(
         draft,
         headed=headed,
         screenshot_path=screenshot_path,
+        material=material,
+        gender=gender,
+        error_screenshot_path=error_screenshot_path,
+        progress_cb=progress_cb,
     ))
-
