@@ -79,3 +79,76 @@ export function recommendedVintedFields(ld: ListingData | null | undefined): str
   if (isFashion && !(ld.color || "").trim()) out.push("colore");
   return out;
 }
+
+const UNBRANDED_VALUES = new Set([
+  "",
+  "senza marca",
+  "nessuna marca",
+  "nessun marchio",
+  "senza marchio",
+  "unbranded",
+  "generic",
+  "generico",
+]);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function titleSeparator(titlePattern?: string | null): string | null {
+  const pat = (titlePattern ?? "Marca - Tipo Prodotto").trim();
+  if (!pat) return " - ";
+  const m = pat.match(/^marca\s*([-–—|·:/]+)\s*.+$/i);
+  if (!m) return null;
+  const raw = m[1];
+  if (raw === "-" || raw === "–" || raw === "—") return " - ";
+  if (raw === ":") return ": ";
+  return ` ${raw} `;
+}
+
+/** Formatta un titolo nello schema uniforme del profilo (default: "Marca - Tipo Prodotto"). */
+export function formatListingTitle(
+  title: string,
+  brand?: string | null,
+  titlePattern?: string | null,
+  maxLen = 80,
+): string {
+  const rawTitle = (title || "").replace(/\s+/g, " ").trim();
+  const cleanBrand = (brand || "").replace(/\s+/g, " ").trim();
+  const sep = titleSeparator(titlePattern);
+
+  const truncate = (txt: string) => {
+    const clean = txt.replace(/\s+/g, " ").trim();
+    if (clean.length <= maxLen) return clean;
+    const cut = clean.slice(0, maxLen - 1);
+    const trimmed = cut.includes(" ") ? cut.slice(0, cut.lastIndexOf(" ")) : cut;
+    return trimmed.replace(/[\s\-–—|,.:;]+$/g, "");
+  };
+
+  if (!rawTitle && !cleanBrand) return "";
+  if (sep === null) return truncate(rawTitle || cleanBrand);
+
+  if (!cleanBrand || UNBRANDED_VALUES.has(cleanBrand.toLowerCase())) {
+    let cleaned = rawTitle.replace(/^[-–—|·:/\s]+/, "").trim();
+    if (cleaned && cleaned[0] === cleaned[0].toLowerCase()) {
+      cleaned = cleaned[0].toUpperCase() + cleaned.slice(1);
+    }
+    return truncate(cleaned);
+  }
+
+  if (!rawTitle) return truncate(cleanBrand);
+
+  const brandRe = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(cleanBrand)}(?=$|[^\\p{L}\\p{N}])`, "giu");
+  let rest = rawTitle
+    .replace(brandRe, "$1")
+    .replace(/^[\s\-–—|·:/,]+/, "")
+    .replace(/[\s\-–—|·:/,]+$/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  if (!rest) return truncate(cleanBrand);
+  if (rest[0] === rest[0].toLowerCase()) {
+    rest = rest[0].toUpperCase() + rest.slice(1);
+  }
+  return truncate(`${cleanBrand}${sep}${rest}`);
+}

@@ -40,6 +40,7 @@ import type {
 } from "../types";
 import {
   formatEuro,
+  formatListingTitle,
   isHttpUrl,
   orderedItemPhotos,
   VINTED_CONDITIONS,
@@ -1012,16 +1013,37 @@ export function ItemEditorDrawer({
             <section className="paper-card p-5 space-y-4">
               <div className="grid gap-4 sm:grid-cols-3">
                 <div className="sm:col-span-2">
-                  <label className="field-label" htmlFor="ed-title">
-                    Titolo inserzione
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="field-label" htmlFor="ed-title">
+                      Titolo inserzione
+                    </label>
+                    {(() => {
+                      const formatted = formatListingTitle(
+                        form.title,
+                        form.brand,
+                        templates?.title_pattern,
+                      );
+                      if (!formatted || formatted === form.title.trim()) return null;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setForm((f) => ({ ...f, title: formatted }))}
+                          title={`Formatta come: ${formatted}`}
+                          className="mb-1 text-[11px] font-bold underline hover:opacity-80"
+                          style={{ color: "var(--thread)" }}
+                        >
+                          Applica &ldquo;{templates?.title_pattern || "Marca - Tipo Prodotto"}&rdquo;
+                        </button>
+                      );
+                    })()}
+                  </div>
                   <input
                     id="ed-title"
                     type="text"
                     className="field-input"
                     value={form.title}
                     onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
-                    placeholder="es. Maglione lana merino blu navy"
+                    placeholder={`es. ${templates?.title_example || "Conte Of Florence - Polo Bianca"}`}
                   />
                 </div>
                 <div>

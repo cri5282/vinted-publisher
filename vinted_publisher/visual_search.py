@@ -21,7 +21,7 @@ from .barcode import (
     lookup_barcode_databases,
 )
 from .models import ListingData
-from .templates import merge_templates
+from .templates import format_listing_title, merge_templates
 
 VISUAL_SEARCH_TIMEOUT = 18
 
@@ -396,11 +396,13 @@ def build_listing_from_report(
     photo_order = list(existing.photo_order) if existing and existing.photo_order else []
     category_path = list(existing.category_path) if existing and existing.category_path else []
 
-    if brand and raw_name and brand.lower() not in raw_name.lower():
-        composed_title = f"{brand} {raw_name}"
-    else:
-        composed_title = raw_name or (existing.title if existing else "") or "Prodotto"
-    computed_title = _truncate_title(composed_title, 80)
+    composed_title = format_listing_title(
+        raw_name or (existing.title if existing else "") or "Prodotto",
+        brand,
+        title_pattern=tpl_cfg.get("title_pattern"),
+        max_len=80,
+    )
+    computed_title = composed_title or "Prodotto"
 
     final_title = computed_title if (overwrite or not existing or not existing.title) else existing.title
     final_brand = (brand or (existing.brand if existing else "")) if overwrite else ((existing.brand if existing else "") or brand)

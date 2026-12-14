@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from typing import Any
 
 DEFAULT_TEMPLATES: dict[str, Any] = {
     "tone": "diretto",  # "diretto" | "dettagliato" | "cordiale"
     "use_emoji": False,
+    "title_pattern": "Marca - Tipo Prodotto",
+    "title_example": "Conte Of Florence - Polo Bianca",
     "footer": "Spedizione rapida con imballaggio accurato. Disponibile per misure, info o foto aggiuntive!",
     "base_pattern": (
-        "Struttura la descrizione in blocchi brevi e leggibili:\n"
-        "1. Apertura: cosa è il prodotto (marca, modello/titolo esatto, tratto distintivo).\n"
-        "2. Dettagli chiave: 3-5 righe sintetiche con specifiche utili (materiale, taglia/misure, edizione, compatibilità o accessori inclusi).\n"
-        "3. Stato reale: descrivi onestamente le condizioni osservate nelle foto (nuovo/sigillato, usato poco, eventuali segni).\n"
+        "Mantieni uno stile pulito, lineare e omologato su tutto il profilo, usando sempre questi blocchi ordinati:\n"
+        "1. Apertura (1 frase): presentazione essenziale del prodotto (marca, modello/tipo e tratto distintivo).\n"
+        "2. Dettagli chiave (3-5 righe con trattino '- '): specifiche certe come taglia/formato, colore, materiale, vestibilità/edizione o accessori inclusi.\n"
+        "3. Condizioni (1-2 righe): descrizione chiara e onesta dello stato reale osservato nelle foto.\n"
         "4. Chiusura: aggiungi la nota finale configurata."
     ),
     "condition_rules": {
@@ -94,6 +97,77 @@ DEFAULT_TEMPLATES: dict[str, Any] = {
     ],
 }
 
+_UNBRANDED_VALUES = {"", "senza marca", "nessuna marca", "nessun marchio", "senza marchio", "unbranded", "generic", "generico"}
+
+
+def _truncate_clean(text: str, limit: int = 80) -> str:
+    clean = re.sub(r"\s+", " ", text).strip()
+    if len(clean) <= limit:
+        return clean
+    cut = clean[: limit - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.strip(" -–—|,.:;")
+
+
+def _title_separator(title_pattern: str | None) -> str | None:
+    """Return the normalized separator when `title_pattern` starts with 'Marca <sep> ...', else None."""
+    pat = (title_pattern if title_pattern is not None else DEFAULT_TEMPLATES["title_pattern"]).strip()
+    if not pat:
+        return " - "
+    m = re.match(r"^marca\s*([-–—|·:/]+)\s*.+$", pat, flags=re.IGNORECASE)
+    if not m:
+        return None
+    raw_sep = m.group(1)
+    if raw_sep in {"-", "–", "—"}:
+        return " - "
+    if raw_sep == ":":
+        return ": "
+    return f" {raw_sep} "
+
+
+def format_listing_title(
+    title: str,
+    brand: str = "",
+    *,
+    title_pattern: str | None = None,
+    max_len: int = 80,
+) -> str:
+    """Format a listing title into the configured uniform profile format (default: 'Marca - Tipo Prodotto')."""
+    raw_title = re.sub(r"\s+", " ", (title or "").strip())
+    clean_brand = re.sub(r"\s+", " ", (brand or "").strip())
+    sep = _title_separator(title_pattern)
+
+    if not raw_title and not clean_brand:
+        return ""
+    if sep is None:
+        return _truncate_clean(raw_title or clean_brand, max_len)
+
+    if not clean_brand or clean_brand.lower() in _UNBRANDED_VALUES:
+        cleaned = re.sub(r"^[-–—|·:/\s]+", "", raw_title).strip()
+        if cleaned and cleaned[0].islower():
+            cleaned = cleaned[0].upper() + cleaned[1:]
+        return _truncate_clean(cleaned, max_len)
+
+    if not raw_title:
+        return _truncate_clean(clean_brand, max_len)
+
+    brand_re = re.compile(rf"(?<!\w){re.escape(clean_brand)}(?!\w)", flags=re.IGNORECASE)
+    # Remove duplicate brand occurrence(s) from the product description part
+    rest = brand_re.sub("", raw_title)
+    # Normalize leading/trailing separators left over after removing brand
+    rest = re.sub(r"^[\s\-–—|·:/,]+", "", rest)
+    rest = re.sub(r"[\s\-–—|·:/,]+$", "", rest)
+    rest = re.sub(r"\s{2,}", " ", rest).strip()
+
+    if not rest:
+        return _truncate_clean(clean_brand, max_len)
+
+    if rest[0].islower():
+        rest = rest[0].upper() + rest[1:]
+
+    return _truncate_clean(f"{clean_brand}{sep}{rest}", max_len)
+
 
 def merge_templates(stored: dict[str, Any] | None) -> dict[str, Any]:
     """Return complete templates config filling missing keys from defaults."""
@@ -104,6 +178,10 @@ def merge_templates(stored: dict[str, Any] | None) -> dict[str, Any]:
         base["tone"] = stored["tone"]
     if isinstance(stored.get("use_emoji"), bool):
         base["use_emoji"] = stored["use_emoji"]
+    if isinstance(stored.get("title_pattern"), str) and stored["title_pattern"].strip():
+        base["title_pattern"] = stored["title_pattern"].strip()
+    if isinstance(stored.get("title_example"), str) and stored["title_example"].strip():
+        base["title_example"] = stored["title_example"].strip()
     if isinstance(stored.get("footer"), str):
         base["footer"] = stored["footer"]
     if isinstance(stored.get("base_pattern"), str) and stored["base_pattern"].strip():
@@ -140,7 +218,7 @@ def build_template_prompt_block(
     templates: dict[str, Any] | None,
     forced_product_type: str | None = None,
 ) -> str:
-    """Render the active pattern, tone, condition rules, and product-type guidelines for Gemini."""
+    """Render the active pattern, title format, tone, condition rules, and product-type guidelines for Gemini."""
     cfg = merge_templates(templates)
     tone_desc = {
         "diretto": "Naturale, sintetico, concreto e senza fronzoli pubblicitari.",
@@ -155,6 +233,16 @@ def build_template_prompt_block(
     )
 
     lines = [
+        "PATTERN TITOLO (OBBLIGATORIO — mantieni tutti gli annunci del profilo lineari e riconoscibili):",
+        f"- Formato esatto: {cfg['title_pattern']}",
+        f"- Esempio di riferimento: \"{cfg['title_example']}\"",
+        (
+            "- Regole titolo: usa sempre il formato sopra con iniziali maiuscole pulite (Title Case) e il separatore configurato; "
+            "mantienilo breve ed essenziale (solo Marca + Tipo Prodotto + 1 dettaglio visivo chiave come colore o modello/formato); "
+            "NON inserire parole superflue come 'Vendo', 'Bellissima', taglia ('Taglia M'), 'Uomo/Donna' o stato ('Ottime condizioni') nel titolo. "
+            "Se il prodotto è senza marca, scrivi solo il Tipo Prodotto pulito (es. 'Polo Bianca')."
+        ),
+        "",
         f"TONO: {tone_desc}",
         f"EMOJI: {emoji_line}",
         "",

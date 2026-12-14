@@ -183,6 +183,46 @@ export function StileView({
                   </div>
                 </div>
 
+                <div
+                  className="rounded-lg border p-4 space-y-3"
+                  style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+                >
+                  <div>
+                    <h3 className="font-display text-sm font-bold">Formato titolo (profilo lineare)</h3>
+                    <p className="text-xs" style={{ color: "var(--muted)" }}>
+                      Ogni nuovo annuncio e importazione segue questo schema uniforme (senza taglia, condizioni o fronzoli nel titolo).
+                    </p>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="field-label" htmlFor="tpl-title-pattern">
+                        Schema titolo
+                      </label>
+                      <input
+                        id="tpl-title-pattern"
+                        type="text"
+                        className="field-input text-sm"
+                        value={draft.title_pattern ?? "Marca - Tipo Prodotto"}
+                        onChange={(e) => setDraft({ ...draft, title_pattern: e.target.value })}
+                        placeholder="Marca - Tipo Prodotto"
+                      />
+                    </div>
+                    <div>
+                      <label className="field-label" htmlFor="tpl-title-example">
+                        Esempio di riferimento
+                      </label>
+                      <input
+                        id="tpl-title-example"
+                        type="text"
+                        className="field-input text-sm"
+                        value={draft.title_example ?? "Conte Of Florence - Polo Bianca"}
+                        onChange={(e) => setDraft({ ...draft, title_example: e.target.value })}
+                        placeholder="Conte Of Florence - Polo Bianca"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 <div>
                   <span className="field-label">Tono di scrittura</span>
                   <div className="grid gap-2.5 sm:grid-cols-3">

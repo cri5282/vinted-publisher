@@ -125,6 +125,8 @@ class BarcodeActionRequest(BaseModel):
 class TemplatesPayload(BaseModel):
     tone: str = "diretto"
     use_emoji: bool = False
+    title_pattern: str = ""
+    title_example: str = ""
     footer: str = ""
     base_pattern: str = ""
     condition_rules: dict[str, str] = Field(default_factory=dict)

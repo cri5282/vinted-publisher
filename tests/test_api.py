@@ -181,6 +181,38 @@ def test_barcode_extraction_and_templates_api(tmp_path: Path):
     rst = client.post("/api/templates/reset")
     assert rst.status_code == 200
     assert rst.json()["templates"]["tone"] == "diretto"
+    assert rst.json()["templates"]["title_pattern"] == "Marca - Tipo Prodotto"
+    assert rst.json()["templates"]["title_example"] == "Conte Of Florence - Polo Bianca"
+
+
+def test_uniform_title_formatting_and_prompt_block():
+    from vinted_publisher.templates import build_template_prompt_block, format_listing_title
+    from vinted_publisher.visual_search import build_listing_from_report
+
+    assert format_listing_title("Polo Bianca", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
+    assert format_listing_title("Conte Of Florence - Polo Bianca", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
+    assert format_listing_title("Polo Bianca Conte of Florence", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
+    assert (
+        format_listing_title("French Avenue Forbidden Fruit 100ml", "French Avenue")
+        == "French Avenue - Forbidden Fruit 100ml"
+    )
+    assert format_listing_title("polo bianca", "") == "Polo bianca"
+    assert format_listing_title("Polo Bianca", "Senza marca") == "Polo Bianca"
+    assert format_listing_title("Polo Bianca", "Conte Of Florence", title_pattern="Marca | Prodotto") == "Conte Of Florence | Polo Bianca"
+
+    block = build_template_prompt_block(None)
+    assert "Marca - Tipo Prodotto" in block
+    assert "Conte Of Florence - Polo Bianca" in block
+
+    ld = build_listing_from_report(
+        {
+            "product_name": "Polo Bianca",
+            "brand": "Conte Of Florence",
+            "specs": [],
+            "summary": "Polo in cotone piqué.",
+        }
+    )
+    assert ld.title == "Conte Of Florence - Polo Bianca"
 
 
 def test_sync_watcher_waits_for_syncthing_and_settle(tmp_path: Path):

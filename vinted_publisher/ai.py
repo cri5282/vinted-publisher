@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 from .barcode import build_barcode_prompt_block
 from .media import ensure_jpeg_compatible
 from .models import ListingData
-from .templates import build_template_prompt_block
+from .templates import build_template_prompt_block, format_listing_title, merge_templates
 
 
 def default_gemini_model() -> str:
@@ -150,7 +150,7 @@ def analyze_and_generate(
             "",
             "ISTRUZIONI CAMPI:",
             "- Scrivi in italiano",
-            "- title: conciso (max 80 caratteri), con marca e parole chiave rilevanti per la ricerca su Vinted",
+            "- title: segui RIGOROSAMENTE il PATTERN TITOLO configurato sopra (es. \"Conte Of Florence - Polo Bianca\", max 80 caratteri; stile pulito e lineare, senza taglia/condizioni/fronzoli)",
             "- description: segui rigorosamente il PATTERN BASE, le regole per STATO/CONDIZIONE e il pattern del TIPO DI PRODOTTO",
             "- category_path: percorso COMPLETO fino alla categoria foglia con i nomi ESATTI del menu Vinted.it, primo livello tra Donna/Uomo/Bambini/Casa/Intrattenimento/Animali (es. [\"Uomo\", \"Abbigliamento\", \"Magliette\", \"T-shirt\"], [\"Donna\", \"Bellezza\", \"Profumi\"], [\"Intrattenimento\", \"Libri\", \"Narrativa\"])",
             "- brand: marca o editore (da codice a barre/QR/ricerca web oppure da loghi/etichette nelle foto), altrimenti \"\"",
@@ -218,6 +218,9 @@ def analyze_and_generate(
 
     data = json.loads(text)
     ld = ListingData.from_dict(data)
+
+    tpl_cfg = merge_templates(templates)
+    ld.title = format_listing_title(ld.title, ld.brand, title_pattern=tpl_cfg.get("title_pattern"))
 
     # Ensure photo_order covers every valid index in photos[:total_photos] without duplicates
     valid_order: list[int] = []

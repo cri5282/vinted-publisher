@@ -99,6 +99,8 @@ export interface ProductTypeTemplate {
 export interface TemplatesConfig {
   tone: "diretto" | "dettagliato" | "cordiale";
   use_emoji: boolean;
+  title_pattern?: string;
+  title_example?: string;
   footer: string;
   base_pattern: string;
   condition_rules: Record<string, string>;
