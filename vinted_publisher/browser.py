@@ -360,7 +360,9 @@ async def _set_checked(page: Page, selector: str, wanted: list[str]):
     options = page.locator(selector)
     for i, s in enumerate(states):
         if s["checked"] != (s["text"] in wanted):
-            await options.nth(i).click(timeout=5000)
+            opt = options.nth(i)
+            await opt.scroll_into_view_if_needed(timeout=3000)
+            await opt.click(timeout=8000)
             await asyncio.sleep(0.4)
 
 
@@ -383,7 +385,9 @@ async def _select_size(page: Page, size: str):
     if idx is None:
         raise RuntimeError(f"taglia '{size}' non trovata nel form (opzioni: {[s['lines'][0] for s in states if s['lines']]})")
     if not states[idx]["checked"]:
-        await page.locator(sel).nth(idx).click(timeout=5000)
+        opt = page.locator(sel).nth(idx)
+        await opt.scroll_into_view_if_needed(timeout=3000)
+        await opt.click(timeout=8000)
         await asyncio.sleep(0.5)
 
 
@@ -695,6 +699,11 @@ PRICE_SELECTOR = '[data-testid="price-input--input"], input#price, input[name="p
 SAVE_SELECTOR = '[data-testid="upload-form-save-button"], button[type="submit"]:has-text("Carica"), button[type="submit"]:has-text("Aggiungi")'
 PHOTO_INPUT_SELECTOR = '[data-testid="add-photos-input"], input[type="file"]'
 COLOR_OPTION_SELECTOR = '[role="checkbox"][data-testid^="filter-grid-option"], [role="checkbox"][id^="color-"]'
+SIZE_OPTION_SELECTOR = (
+    '[role="checkbox"][data-testid*="grid-option"], '
+    '[role="radio"][data-testid*="grid-option"], '
+    '[role="radio"][id^="size-"]'
+)
 MATERIAL_OPTION_SELECTOR = '[role="checkbox"][id^="material-"]'
 
 
@@ -739,66 +748,144 @@ async def _dismiss_dropdown(page: Page):
 async def _select_category(page: Page, category_path: list[str], gender: str, title: str) -> str:
     trigger = page.locator("#category")
     await trigger.wait_for(state="visible", timeout=15000)
+    await trigger.scroll_into_view_if_needed(timeout=5000)
     await trigger.click()
     await asyncio.sleep(1.5)
 
-    best: tuple[float, str, str] | None = None  # (score, id, text)
+    current_query: str | None = None
+    # (score, element_id, label_text, source_query) — source_query=None means initial suggestions view
+    best: tuple[float, str, str, str | None] | None = None
+    seen_labels: list[str] = []
 
-    def consider(opts: list[dict[str, str]], bonus: float = 0.0):
+    def consider(opts: list[dict[str, str]], *, source_query: str | None, bonus: float = 0.0):
         nonlocal best
         for o in opts:
-            if not o.get("id"):
+            oid = o.get("id") or ""
+            txt = o.get("text") or ""
+            if txt and txt not in seen_labels and len(seen_labels) < 12:
+                seen_labels.append(txt)
+            if not oid:
                 continue
-            s = score_category(o["text"], category_path, gender) + bonus
+            s = score_category(txt, category_path, gender) + bonus
             if best is None or s > best[0]:
-                best = (s, o["id"], o["text"])
+                best = (s, oid, txt, source_query)
 
-    # 1) Vinted's own suggestions (computed from photos + title) — slight bonus, they are leaf categories
-    consider(await _collect_options(page, '[id^="catalog-suggestion-"]'), bonus=0.25)
-
-    # 2) Search box results
-    search = page.locator("#catalog-search-input")
-    if await search.count():
-        for q in category_queries(category_path, title):
-            await search.fill(q)
-            await asyncio.sleep(2)
-            consider(await _collect_options(page, '[id^="catalog-search-"][id$="-result"]'))
-            if best and best[0] >= 3.0:
-                break
-
-    if best and best[0] > 0.5:
-        await page.locator(f'[id="{best[1]}"]').first.click(timeout=5000)
-        await asyncio.sleep(1.5)
-    else:
-        # 3) Manual tree navigation by exact level names
+    async def _reset_dropdown():
+        nonlocal current_query
+        search = page.locator("#catalog-search-input")
         if await search.count():
-            await search.fill("")
-            await asyncio.sleep(1)
-        navigated = False
+            try:
+                await search.fill("")
+                await asyncio.sleep(1.0)
+            except Exception:
+                pass
+        has_sugg = await page.locator('[id^="catalog-suggestion-"]').count()
+        has_tree = await page.locator(
+            '[id^="catalog-"]:not([id^="catalog-search"]):not([id^="catalog-suggestion"])'
+        ).count()
+        search_val = ""
+        if await search.count():
+            try:
+                search_val = (await search.input_value(timeout=1500) or "").strip()
+            except Exception:
+                pass
+        if (not has_sugg and not has_tree) or search_val:
+            await _dismiss_dropdown(page)
+            await trigger.scroll_into_view_if_needed(timeout=5000)
+            await trigger.click()
+            await asyncio.sleep(1.2)
+        current_query = None
+
+    async def _fill_query(q: str):
+        nonlocal current_query
+        search = page.locator("#catalog-search-input")
+        await search.fill(q)
+        current_query = q
+        await asyncio.sleep(1.8)
+
+    async def _click_id(elem_id: str) -> bool:
+        loc = page.locator(f'[id="{elem_id}"]').first
+        try:
+            await loc.wait_for(state="visible", timeout=4000)
+            await loc.scroll_into_view_if_needed(timeout=3000)
+            await loc.click(timeout=8000)
+            await asyncio.sleep(1.5)
+            return True
+        except Exception:
+            return False
+
+    # 1) Vinted's own suggestions (computed from photos + title)
+    consider(
+        await _collect_options(page, '[id^="catalog-suggestion-"]'),
+        source_query=None,
+        bonus=0.25,
+    )
+    sugg_best = best
+    if best and best[0] >= 3.5:
+        await _click_id(best[1])
+
+    # 2) Search box queries (only if Step 1 did not already select a confident category)
+    if not await _field_value(page, "#category"):
+        search = page.locator("#catalog-search-input")
+        if await search.count():
+            for q in category_queries(category_path, title):
+                await _fill_query(q)
+                consider(
+                    await _collect_options(page, '[id^="catalog-search-"][id$="-result"]'),
+                    source_query=q,
+                )
+                if best and best[0] >= 3.5:
+                    break
+
+        if best and best[0] > 0.5:
+            if best[3] != current_query:
+                if best[3] is None:
+                    await _reset_dropdown()
+                else:
+                    await _fill_query(best[3])
+            await _click_id(best[1])
+
+    # 3) Fallback if still empty: manual tree navigation, then best suggestion
+    if not await _field_value(page, "#category"):
+        await _reset_dropdown()
         for level in [p for p in category_path if p and p.strip()]:
-            opt = page.locator('[id^="catalog-"]:not([id^="catalog-search"]):not([id^="catalog-suggestion"])').filter(
-                has_text=re.compile(r"^\s*" + re.escape(level.strip()) + r"\s*$", re.I)
-            )
+            opt = page.locator(
+                '[id^="catalog-"]:not([id^="catalog-search"]):not([id^="catalog-suggestion"])'
+            ).filter(has_text=re.compile(r"^\s*" + re.escape(level.strip()) + r"\s*$", re.I))
             if await opt.count():
-                await opt.first.click(timeout=5000)
-                navigated = True
-                await asyncio.sleep(1.2)
+                try:
+                    await opt.first.scroll_into_view_if_needed(timeout=3000)
+                    await opt.first.click(timeout=8000)
+                    await asyncio.sleep(1.2)
+                except Exception:
+                    break
             else:
                 break
-        if not navigated:
-            sugg = page.locator('[id^="catalog-suggestion-"]')
-            if await sugg.count():
-                await sugg.first.click(timeout=5000)
-                await asyncio.sleep(1.5)
+
+        if not await _field_value(page, "#category"):
+            await _reset_dropdown()
+            clicked = False
+            if sugg_best:
+                clicked = await _click_id(sugg_best[1])
+            if not clicked:
+                sugg = page.locator('[id^="catalog-suggestion-"]')
+                if await sugg.count():
+                    try:
+                        await sugg.first.scroll_into_view_if_needed(timeout=3000)
+                        await sugg.first.click(timeout=8000)
+                        await asyncio.sleep(1.5)
+                    except Exception:
+                        pass
 
     value = await _field_value(page, "#category")
     if not value:
         await _dismiss_dropdown(page)
         value = await _field_value(page, "#category")
     if not value:
+        seen_txt = f" (opzioni viste: {seen_labels[:5]})" if seen_labels else ""
         raise ListingFormError(
-            f"categoria '{' > '.join(category_path)}' non trovata su Vinted: correggila nell'editor "
-            "(usa i nomi delle categorie Vinted, es. 'Uomo > Abbigliamento > Magliette e t-shirt')"
+            f"categoria '{' > '.join(category_path)}' non trovata su Vinted{seen_txt}: "
+            "correggila nell'editor (usa i nomi delle categorie Vinted, es. 'Uomo > Abbigliamento > Magliette e t-shirt')"
         )
     return value
 
@@ -807,6 +894,7 @@ async def _select_brand(page: Page, brand: str) -> str:
     trigger = page.locator("#brand")
     if not await trigger.count():
         return ""
+    await trigger.scroll_into_view_if_needed(timeout=5000)
     await trigger.click()
     await asyncio.sleep(1)
     search = page.locator("#brand-search-input")
@@ -822,16 +910,22 @@ async def _select_brand(page: Page, brand: str) -> str:
         if not pick and not exact_only:
             pick = next((o for o in opts if norm(o["text"].split("\n")[0]).startswith(target)), None)
         if pick:
-            await page.locator(f'[id="{pick["id"]}"]').first.click(timeout=5000)
+            loc = page.locator(f'[id="{pick["id"]}"]').first
+            await loc.scroll_into_view_if_needed(timeout=3000)
+            await loc.click(timeout=8000)
             await asyncio.sleep(1)
             return True
         if not exact_only:
             # "Usa 'xyz' come marca" custom-brand entry offered by Vinted for unknown brands
-            custom = page.get_by_text(re.compile(r"(usa|aggiungi|utilizza).{0,12}" + re.escape(q), re.I))
-            if await custom.count():
-                await custom.first.click(timeout=5000)
-                await asyncio.sleep(1)
-                return True
+            try:
+                custom = page.get_by_text(re.compile(r"(usa|aggiungi|utilizza).{0,12}" + re.escape(q), re.I))
+                if await custom.count():
+                    await custom.first.scroll_into_view_if_needed(timeout=3000)
+                    await custom.first.click(timeout=8000)
+                    await asyncio.sleep(1)
+                    return True
+            except Exception:
+                pass
         return False
 
     picked = False
@@ -843,6 +937,24 @@ async def _select_brand(page: Page, brand: str) -> str:
                 picked = True
                 break
     if not picked:
+        try:
+            if await search.count():
+                await search.fill("")
+                await asyncio.sleep(0.6)
+            no_brand_pat = re.compile(
+                r"^\s*(" + "|".join(re.escape(lbl) for lbl in NO_BRAND_LABELS) + r")\s*$", re.I
+            )
+            direct = page.locator(
+                '[role="radio"], [role="checkbox"], [id^="brand-"]:not(#brand-search-input)'
+            ).filter(has_text=no_brand_pat)
+            if await direct.count():
+                await direct.first.scroll_into_view_if_needed(timeout=3000)
+                await direct.first.click(timeout=8000)
+                await asyncio.sleep(1)
+                picked = True
+        except Exception:
+            pass
+    if not picked:
         await _dismiss_dropdown(page)
     return await _field_value(page, "#brand")
 
@@ -851,22 +963,60 @@ async def _select_size_field(page: Page, size: str):
     trigger = page.locator("#size")
     if not await trigger.count():
         return ""
+    await trigger.scroll_into_view_if_needed(timeout=5000)
     await trigger.click()
     await asyncio.sleep(1)
-    last_err: Exception | None = None
+
+    sel = SIZE_OPTION_SELECTOR
+    try:
+        await page.locator(sel).first.wait_for(state="visible", timeout=8000)
+        await asyncio.sleep(0.6)
+    except Exception:
+        pass
+
+    states = await page.evaluate(
+        """(sel) => [...document.querySelectorAll(sel)]
+            .map((o, domIdx) => ({
+                domIdx,
+                visible: o.offsetParent !== null || o.getClientRects().length > 0,
+                lines: (o.innerText || o.textContent || '').split('\\n').map(s => s.trim()).filter(Boolean),
+                checked: o.getAttribute('aria-checked') === 'true' || !!o.querySelector('input:checked'),
+            }))
+            .filter(s => s.visible)""",
+        sel,
+    )
+
+    norm_compact = lambda s: re.sub(r"\s+", "", s).lower()
+    matched: dict[str, Any] | None = None
     for cand in size_candidates(size) + ONE_SIZE_LABELS:
-        try:
-            await _select_size(page, cand)
-            last_err = None
+        target_compact = norm_compact(cand)
+        if not target_compact:
+            continue
+        matched = next(
+            (
+                s
+                for s in states
+                if norm_compact("/".join(s["lines"])) == target_compact
+                or (s["lines"] and norm_compact(s["lines"][0]) == target_compact)
+            ),
+            None,
+        )
+        if matched is not None:
             break
-        except Exception as e:  # try next candidate
-            last_err = e
+
+    if matched is not None and not matched["checked"]:
+        opt = page.locator(sel).nth(matched["domIdx"])
+        await opt.scroll_into_view_if_needed(timeout=3000)
+        await opt.click(timeout=8000)
+        await asyncio.sleep(0.5)
+
     await _dismiss_dropdown(page)
     value = await _field_value(page, "#size")
     if not value:
-        detail = f" ({last_err})" if last_err else ""
+        avail = [s["lines"][0] for s in states if s["lines"]][:12]
+        avail_txt = f" (opzioni Vinted: {avail})" if avail else ""
         raise ListingFormError(
-            f"taglia obbligatoria per questa categoria: '{size or 'vuota'}' non trovata{detail}. Correggila nell'editor"
+            f"taglia obbligatoria per questa categoria: '{size or 'vuota'}' non trovata{avail_txt}. Correggila nell'editor"
         )
     return value
 
@@ -878,6 +1028,7 @@ async def _select_condition(page: Page, condition: str) -> str:
     pattern = condition_pattern(condition)
     if not pattern:
         raise ListingFormError("condizioni mancanti: impostale nell'editor")
+    await trigger.scroll_into_view_if_needed(timeout=5000)
     await trigger.click()
     await asyncio.sleep(1)
     radios = page.locator('[role="radio"][id^="condition-"]')
@@ -890,7 +1041,8 @@ async def _select_condition(page: Page, condition: str) -> str:
         labels = [o["text"].split("\n")[0] for o in await _collect_options(page, '[role="radio"]')]
         await _dismiss_dropdown(page)
         raise ListingFormError(f"condizione '{condition}' non disponibile (opzioni Vinted: {labels})")
-    await opt.first.click(timeout=5000)
+    await opt.first.scroll_into_view_if_needed(timeout=3000)
+    await opt.first.click(timeout=8000)
     await asyncio.sleep(1.2)
     await _dismiss_dropdown(page)
     return await _field_value(page, "#condition")
@@ -901,6 +1053,7 @@ async def _select_colors(page: Page, color: str) -> str:
     if not await trigger.count():
         return ""
     if color.strip():
+        await trigger.scroll_into_view_if_needed(timeout=5000)
         await trigger.click()
         await asyncio.sleep(1)
         opts = await _collect_options(page, COLOR_OPTION_SELECTOR)
@@ -926,6 +1079,7 @@ async def _select_material(page: Page, material: str):
     if not material.strip() or not await trigger.count():
         return
     try:
+        await trigger.scroll_into_view_if_needed(timeout=5000)
         await trigger.click()
         await asyncio.sleep(1)
         opts = await _collect_options(page, MATERIAL_OPTION_SELECTOR)

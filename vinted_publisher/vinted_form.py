@@ -243,8 +243,17 @@ def score_category(text: str, category_path: list[str], gender: str = "") -> flo
             hits = sum(1 for w in words if w[:-1] in t)  # tolerate singular/plural (maglion-e/i)
             score += weight * 0.6 * hits / len(words)
     g = norm(gender)
-    gender_map = {"uomo": "uomo", "donna": "donna", "bambino a": "bambini", "bambino": "bambini", "bambina": "bambini"}
+    gender_map = {
+        "uomo": "uomo",
+        "donna": "donna",
+        "bambini": "bambini",
+        "bambino a": "bambini",
+        "bambino": "bambini",
+        "bambina": "bambini",
+    }
     g_key = gender_map.get(g)
+    if not g_key and path:
+        g_key = gender_map.get(norm(path[0]))
     if g_key:
         if g_key in t:
             score += 1.5
@@ -258,11 +267,21 @@ def category_queries(category_path: list[str], title: str = "") -> list[str]:
     path = [p.strip() for p in (category_path or []) if p and p.strip()]
     out: list[str] = []
     if path:
-        out.append(path[-1])
+        leaf = path[-1]
+        out.append(leaf)
+        leaf_words = [
+            w for w in re.findall(r"[A-Za-zÀ-ÿ0-9\-]+", leaf)
+            if len(w) >= 4 and norm(w) not in _STOP
+        ]
+        if len(leaf.split()) >= 2 and leaf_words:
+            out.append(max(leaf_words, key=len))
         if len(path) >= 2:
             out.append(path[-2])
     if title:
-        words = [w for w in re.findall(r"[A-Za-zÀ-ÿ\-]{4,}", title)][:2]
+        words = [
+            w for w in re.findall(r"[A-Za-zÀ-ÿ\-]{4,}", title)
+            if norm(w) not in _STOP
+        ][:2]
         if words:
             out.append(" ".join(words))
     seen: set[str] = set()
