@@ -6,6 +6,7 @@ import type {
   JobRecord,
   JobSnapshot,
   ListingData,
+  OptimizePhotosResponse,
   OverviewResponse,
   PhotoItem,
   RemoteLoginStatus,
@@ -312,6 +313,11 @@ export const api = {
     }),
   emptyTrash: (cfg: ServerConfig) =>
     request<{ deleted_count: number }>(cfg, "/api/trash/empty", { method: "POST" }),
+  optimizePhotos: (cfg: ServerConfig, dryRun = false) =>
+    request<OptimizePhotosResponse>(cfg, "/api/media/optimize", {
+      method: "POST",
+      body: JSON.stringify({ dry_run: dryRun }),
+    }),
   researchBarcode: (
     cfg: ServerConfig,
     folder: string,

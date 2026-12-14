@@ -275,6 +275,26 @@ export interface StyleResponse {
   sample_size: number;
 }
 
+export interface OptimizePhotosResponse {
+  checked: number;
+  oversized: number;
+  optimized: number;
+  saved_bytes: number;
+  dry_run: boolean;
+  items: Array<{
+    path: string;
+    before_bytes: number;
+    after_bytes: number;
+    width: number;
+    height: number;
+    converted_to?: string | null;
+  }>;
+  errors: Array<{
+    path: string;
+    error: string;
+  }>;
+}
+
 export interface ServerConfig {
   baseUrl: string;
   token: string;

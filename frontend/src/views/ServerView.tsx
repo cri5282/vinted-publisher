@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   ExternalLink,
   FolderSync,
+  ImageDown,
   Loader2,
   LogIn,
   Monitor,
@@ -56,9 +57,33 @@ export function ServerView({
 }: ServerViewProps) {
   const [loginBusy, setLoginBusy] = useState(false);
   const [watcherBusy, setWatcherBusy] = useState(false);
+  const [optBusy, setOptBusy] = useState(false);
 
   const checkingSession = job?.status === "running" && job.kind === "session-check";
   const anyRunning = job?.status === "running";
+
+  async function handleOptimizePhotos() {
+    setOptBusy(true);
+    try {
+      const res = await api.optimizePhotos(config, false);
+      if (res.errors.length > 0 && res.optimized === 0) {
+        onNotify(`Errore ottimizzazione foto: ${res.errors[0].error}`, "err");
+      } else if (res.optimized > 0) {
+        onNotify(
+          `Ottimizzate ${res.optimized} foto (risparmiati ${(res.saved_bytes / 1e6).toFixed(1)} MB).`,
+        );
+      } else {
+        onNotify(`Tutte le ${res.checked} foto rientrano già nei limiti Vinted.`);
+      }
+    } catch (e) {
+      onNotify(
+        e instanceof ApiError ? e.message : "Impossibile ottimizzare le foto su Oracle.",
+        "err",
+      );
+    } finally {
+      setOptBusy(false);
+    }
+  }
 
   async function handleStartRemoteLogin() {
     setLoginBusy(true);
@@ -306,6 +331,32 @@ export function ServerView({
               </div>
             </dl>
           )}
+
+          {/* Vinted Photo Optimization */}
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 border-t pt-4"
+            style={{ borderColor: "var(--line)" }}
+          >
+            <div className="min-w-0 flex-1">
+              <span className="field-label mb-0.5">Ottimizzazione foto Vinted</span>
+              <p className="text-xs" style={{ color: "var(--muted)" }}>
+                Upload e pubblicazione riducono già in automatico foto HEIC o troppo grandi; usa questo comando per snellire subito i file presenti in <code>SYNC_DIR</code>.
+              </p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm shrink-0"
+              disabled={anyRunning || optBusy}
+              onClick={handleOptimizePhotos}
+            >
+              {optBusy ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : (
+                <ImageDown size={14} strokeWidth={1.75} />
+              )}
+              Ottimizza foto pesanti
+            </button>
+          </div>
 
           {/* Theme Switcher */}
           <div className="border-t pt-4" style={{ borderColor: "var(--line)" }}>

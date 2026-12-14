@@ -13,7 +13,12 @@ from rich.prompt import Prompt, Confirm
 
 from .models import StateStore, Status, ListingData
 from .scanner import scan_directory
-from .media import read_folder_hint
+from .media import (
+    optimize_sync_dir_photos,
+    ordered_photos,
+    read_folder_hint,
+    resolve_folder_photos,
+)
 from .ai import analyze_and_generate, default_gemini_model
 from . import barcode as barcode_mod
 from . import browser
@@ -229,16 +234,10 @@ def publish(auto_publish: bool):
 
     for folder, data in approved.items():
         ld = ListingData.from_dict(data["listing_data"])
-        photos_dir = sync / folder
-        if photos_dir.is_dir():
-            photos = sorted(photos_dir.iterdir(), key=lambda f: f.name)
-            photos = [p for p in photos if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}]
-        else:
-            photos = [sync / f"{folder}.jpg"]
-
-        # Reorder photos if AI suggested an order
-        if ld.photo_order and len(ld.photo_order) == len(photos):
-            photos = [photos[i] for i in ld.photo_order]
+        photos = ordered_photos(resolve_folder_photos(sync, folder), ld.photo_order)
+        if not photos:
+            console.print(f"\n[yellow]⏭ {ld.title or folder}: nessuna foto trovata, salto.[/yellow]")
+            continue
 
         console.print(f"\n📤 {'Bozza' if draft else 'Pubblico'}: {ld.title}")
         try:
@@ -349,6 +348,38 @@ def reset(folder: str):
         console.print(f"[green]{folder} resettato.[/green]")
     else:
         console.print(f"[yellow]{folder} non trovato.[/yellow]")
+
+
+@cli.command(name="optimize-photos")
+@click.option("--dry-run", is_flag=True, default=False, help="Mostra solo le foto fuori limite senza modificarle")
+def optimize_photos(dry_run: bool):
+    """Riduce in blocco le foto in SYNC_DIR che eccedono i limiti Vinted."""
+    sync = _sync_dir()
+    if not sync.exists():
+        console.print(f"[red]Cartella SYNC_DIR non trovata: {sync}[/red]")
+        return
+
+    res = optimize_sync_dir_photos(sync, dry_run=dry_run)
+    console.print(
+        f"Controllate: [bold]{res['checked']}[/bold] | "
+        f"Fuori limite: [yellow]{res['oversized']}[/yellow] | "
+        f"Ottimizzate: [green]{res['optimized']}[/green] | "
+        f"Spazio risparmiato: [cyan]{res['saved_bytes'] / 1_000_000:.2f} MB[/cyan]"
+    )
+    for item in res["items"]:
+        before_mb = item["before_bytes"] / 1_000_000
+        after_mb = item["after_bytes"] / 1_000_000
+        if dry_run:
+            console.print(
+                f"  • {item['path']} ({before_mb:.2f} MB, {item['width']}x{item['height']})"
+            )
+        else:
+            dest = f" → {item['converted_to']}" if item.get("converted_to") else ""
+            console.print(
+                f"  [green]✓[/green] {item['path']}{dest}: {before_mb:.2f} MB → {after_mb:.2f} MB ({item['width']}x{item['height']})"
+            )
+    for err in res["errors"]:
+        console.print(f"  [red]✗ {err['path']}: {err['error']}[/red]")
 
 
 def main():

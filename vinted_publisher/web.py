@@ -35,6 +35,7 @@ from .media import (
     HEIF_SUPPORTED,
     draft_screenshot_path,
     ensure_thumbnail,
+    optimize_sync_dir_photos,
     read_folder_hint,
     resolve_folder_photos,
     resolve_photo_path,
@@ -164,6 +165,10 @@ class ImportUrlRequest(BaseModel):
     title_hint: str | None = None
     product_type: str | None = None
     overwrite_fields: bool = True
+
+
+class OptimizePhotosRequest(BaseModel):
+    dry_run: bool = False
 
 
 def _parse_origins(raw: str | None) -> list[str]:
@@ -911,6 +916,27 @@ def create_app(
         if not shot.exists():
             raise HTTPException(status_code=404, detail="Screenshot bozza non disponibile.")
         return FileResponse(shot, media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+    @app.post("/api/media/optimize", dependencies=[Depends(require_auth)])
+    def optimize_media_photos(body: OptimizePhotosRequest | None = None):
+        if jobs.is_running():
+            raise HTTPException(
+                status_code=409,
+                detail="Attendi la fine del job in corso prima di ottimizzare le foto.",
+            )
+        sync = get_sync_dir()
+        dry_run = bool(body.dry_run) if body else False
+        if not sync.exists():
+            return {
+                "checked": 0,
+                "oversized": 0,
+                "optimized": 0,
+                "saved_bytes": 0,
+                "dry_run": dry_run,
+                "items": [],
+                "errors": [],
+            }
+        return optimize_sync_dir_photos(sync, dry_run=dry_run)
 
     # --- Style Cache & Listing Patterns ---
 

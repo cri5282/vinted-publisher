@@ -8,6 +8,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from PIL import Image, ImageOps
@@ -28,6 +29,13 @@ HINT_PRIORITY = ("qr.txt", "link.txt", "info.txt", "prodotto.txt")
 APP_DATA_DIR = Path.home() / ".vinted-publisher"
 THUMBS_DIR = APP_DATA_DIR / "thumbs"
 DRAFT_SCREENSHOTS_DIR = APP_DATA_DIR / "draft-screenshots"
+VINTED_READY_DIR = APP_DATA_DIR / "vinted-ready"
+
+VINTED_TRIGGER_BYTES = 7 * 1024 * 1024
+VINTED_TARGET_BYTES = int(4.5 * 1024 * 1024)
+VINTED_TRIGGER_SIDE = 4096
+VINTED_TARGET_SIDE = 2560
+VINTED_DIRECT_UPLOAD_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def sanitize_folder_name(raw: str) -> str:
@@ -166,6 +174,51 @@ def ordered_photos(photos: list[Path], photo_order: list[int] | None) -> list[Pa
     return result
 
 
+def _to_rgb_oriented(img: Image.Image) -> Image.Image:
+    """Apply EXIF orientation and convert to opaque RGB (compositing alpha over white)."""
+    img = ImageOps.exif_transpose(img)
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        return bg
+    return img.convert("RGB") if img.mode != "RGB" else img
+
+
+def _save_jpeg_under_limit(
+    img: Image.Image,
+    target: Path,
+    *,
+    target_bytes: int = VINTED_TARGET_BYTES,
+) -> None:
+    """Atomically save `img` as JPEG, stepping quality/size down until <= `target_bytes`."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp")
+    try:
+        for q in (88, 82, 75, 68, 60):
+            img.save(tmp, format="JPEG", quality=q, optimize=True)
+            if tmp.stat().st_size <= target_bytes:
+                tmp.replace(target)
+                return
+        work = img.copy()
+        for _ in range(3):
+            if max(work.size) <= 640:
+                break
+            work = work.resize(
+                (max(1, int(work.width * 0.75)), max(1, int(work.height * 0.75))),
+                Image.Resampling.LANCZOS,
+            )
+            for q in (75, 65):
+                work.save(tmp, format="JPEG", quality=q, optimize=True)
+                if tmp.stat().st_size <= target_bytes:
+                    tmp.replace(target)
+                    return
+        tmp.replace(target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def ensure_jpeg_compatible(path: Path) -> Path:
     """Convert HEIC/HEIF file to JPEG in-place alongside original if needed for AI/Vinted."""
     if path.suffix.lower() not in CONVERT_TO_JPEG_EXTS:
@@ -174,9 +227,49 @@ def ensure_jpeg_compatible(path: Path) -> Path:
     if target.exists() and target.stat().st_mtime >= path.stat().st_mtime:
         return target
     with Image.open(path) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        img.save(target, format="JPEG", quality=92, optimize=True)
+        out_img = _to_rgb_oriented(img)
+    out_img.save(target, format="JPEG", quality=92, optimize=True)
     return target
+
+
+def prepare_vinted_photo(
+    path: Path,
+    *,
+    cache_dir: Path | None = None,
+    trigger_bytes: int = VINTED_TRIGGER_BYTES,
+    target_bytes: int = VINTED_TARGET_BYTES,
+    trigger_side: int = VINTED_TRIGGER_SIDE,
+    target_side: int = VINTED_TARGET_SIDE,
+) -> Path:
+    """Return a Vinted-ready image path (cached JPEG if oversized/HEIC), leaving original untouched."""
+    st = path.stat()
+    try:
+        with Image.open(path) as raw:
+            w, h = raw.size
+    except OSError:
+        return ensure_jpeg_compatible(path)
+
+    needs_convert = path.suffix.lower() not in VINTED_DIRECT_UPLOAD_EXTS
+    if not needs_convert and st.st_size <= trigger_bytes and max(w, h) <= trigger_side:
+        return path
+
+    out_dir = cache_dir or VINTED_READY_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    key = f"{path.resolve()}:{target_side}:{target_bytes}"
+    cached = out_dir / f"{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}.jpg"
+    if (
+        cached.exists()
+        and cached.stat().st_mtime >= st.st_mtime
+        and 0 < cached.stat().st_size <= target_bytes
+    ):
+        return cached
+
+    with Image.open(path) as raw:
+        im = _to_rgb_oriented(raw)
+    if max(im.size) > target_side:
+        im.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+    _save_jpeg_under_limit(im, cached, target_bytes=target_bytes)
+    return cached
 
 
 def save_uploaded_photos(
@@ -184,7 +277,7 @@ def save_uploaded_photos(
     folder_name: str | None,
     files: list[tuple[str, bytes]],
 ) -> tuple[str, list[Path]]:
-    """Save uploaded images into SYNC_DIR/<folder>/, converting HEIC to JPEG and fixing EXIF orientation."""
+    """Save uploaded images into SYNC_DIR/<folder>/, converting HEIC/oversized files and fixing EXIF orientation."""
     if not files:
         raise ValueError("Nessuna foto caricata.")
 
@@ -225,15 +318,25 @@ def save_uploaded_photos(
         if ext in CONVERT_TO_JPEG_EXTS or ext in {".jpg", ".jpeg", ".png", ".webp"}:
             try:
                 with Image.open(io.BytesIO(raw_bytes)) as img:
+                    needs_opt = (
+                        ext in CONVERT_TO_JPEG_EXTS
+                        or len(raw_bytes) > VINTED_TRIGGER_BYTES
+                        or max(img.size) > VINTED_TRIGGER_SIDE
+                    )
+                    if needs_opt:
+                        im = _to_rgb_oriented(img)
+                        if max(im.size) > VINTED_TARGET_SIDE:
+                            im.thumbnail((VINTED_TARGET_SIDE, VINTED_TARGET_SIDE), Image.Resampling.LANCZOS)
+                        out_path = _unique_path(target_dir, stem, ".jpg")
+                        _save_jpeg_under_limit(im, out_path, target_bytes=VINTED_TARGET_BYTES)
+                        saved.append(out_path)
+                        continue
+
                     img = ImageOps.exif_transpose(img)
-                    if ext in CONVERT_TO_JPEG_EXTS:
+                    if ext in {".jpg", ".jpeg"}:
                         out_ext = ".jpg"
                         out_fmt = "JPEG"
-                        img = img.convert("RGB")
-                    elif ext in {".jpg", ".jpeg"}:
-                        out_ext = ".jpg"
-                        out_fmt = "JPEG"
-                        img = img.convert("RGB")
+                        img = _to_rgb_oriented(img)
                     elif ext == ".png":
                         out_ext = ".png"
                         out_fmt = "PNG"
@@ -244,6 +347,15 @@ def save_uploaded_photos(
                     out_path = _unique_path(target_dir, stem, out_ext)
                     save_kwargs = {"quality": 92, "optimize": True} if out_fmt in {"JPEG", "WEBP"} else {}
                     img.save(out_path, format=out_fmt, **save_kwargs)
+                    if out_path.stat().st_size > VINTED_TRIGGER_BYTES:
+                        im = _to_rgb_oriented(img)
+                        if max(im.size) > VINTED_TARGET_SIDE:
+                            im.thumbnail((VINTED_TARGET_SIDE, VINTED_TARGET_SIDE), Image.Resampling.LANCZOS)
+                        jpg_path = _unique_path(target_dir, stem, ".jpg") if out_ext != ".jpg" else out_path
+                        _save_jpeg_under_limit(im, jpg_path, target_bytes=VINTED_TARGET_BYTES)
+                        if jpg_path != out_path:
+                            out_path.unlink(missing_ok=True)
+                            out_path = jpg_path
                     saved.append(out_path)
                     continue
             except Exception as e:
@@ -255,6 +367,117 @@ def save_uploaded_photos(
         raise ValueError("Nessuna immagine valida trovata nei file caricati.")
 
     return safe, saved
+
+
+def optimize_sync_dir_photos(
+    sync_dir: Path,
+    *,
+    dry_run: bool = False,
+    trigger_bytes: int = VINTED_TRIGGER_BYTES,
+    target_bytes: int = VINTED_TARGET_BYTES,
+    trigger_side: int = VINTED_TRIGGER_SIDE,
+    target_side: int = VINTED_TARGET_SIDE,
+) -> dict[str, Any]:
+    """Optimize oversized/HEIC photos inside SYNC_DIR in place (skipping hidden/.trash dirs)."""
+    if not sync_dir.exists() or not sync_dir.is_dir():
+        return {
+            "checked": 0,
+            "oversized": 0,
+            "optimized": 0,
+            "saved_bytes": 0,
+            "dry_run": dry_run,
+            "items": [],
+            "errors": [],
+        }
+
+    checked = 0
+    oversized = 0
+    optimized = 0
+    saved_bytes = 0
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+
+    for p in sorted(sync_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        rel_path = p.relative_to(sync_dir)
+        if any(part.startswith(".") for part in rel_path.parts):
+            continue
+        rel = str(rel_path)
+        checked += 1
+        try:
+            size = p.stat().st_size
+            with Image.open(p) as raw:
+                w, h = raw.size
+        except Exception as e:
+            errors.append({"path": rel, "error": str(e)})
+            continue
+
+        is_heif = p.suffix.lower() in CONVERT_TO_JPEG_EXTS
+        if size <= trigger_bytes and max(w, h) <= trigger_side and not is_heif:
+            continue
+
+        oversized += 1
+        if dry_run:
+            items.append(
+                {
+                    "path": rel,
+                    "before_bytes": size,
+                    "after_bytes": size,
+                    "width": w,
+                    "height": h,
+                    "converted_to": None,
+                }
+            )
+            continue
+
+        try:
+            with Image.open(p) as raw:
+                im = _to_rgb_oriented(raw)
+            if max(im.size) > target_side:
+                im.thumbnail((target_side, target_side), Image.Resampling.LANCZOS)
+
+            if p.suffix.lower() in {".jpg", ".jpeg"}:
+                out = p
+            else:
+                out = p.with_suffix(".jpg")
+                if out != p and out.exists():
+                    out = p.with_name(f"{p.stem}_resized.jpg")
+                    n = 2
+                    while out.exists():
+                        out = p.with_name(f"{p.stem}_resized-{n}.jpg")
+                        n += 1
+
+            _save_jpeg_under_limit(im, out, target_bytes=target_bytes)
+            if out != p:
+                p.unlink(missing_ok=True)
+            after_size = out.stat().st_size
+            with Image.open(out) as final_im:
+                final_w, final_h = final_im.size
+            optimized += 1
+            saved_bytes += max(0, size - after_size)
+            items.append(
+                {
+                    "path": rel,
+                    "before_bytes": size,
+                    "after_bytes": after_size,
+                    "width": final_w,
+                    "height": final_h,
+                    "converted_to": str(out.relative_to(sync_dir)) if out != p else None,
+                }
+            )
+        except Exception as e:
+            errors.append({"path": rel, "error": str(e)})
+
+    return {
+        "checked": checked,
+        "oversized": oversized,
+        "optimized": optimized,
+        "saved_bytes": saved_bytes,
+        "dry_run": dry_run,
+        "items": items,
+        "errors": errors,
+    }
 
 
 def _unique_path(directory: Path, stem: str, ext: str) -> Path:

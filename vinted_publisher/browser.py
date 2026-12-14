@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from playwright.async_api import async_playwright, Page, BrowserContext
 
-from .media import ensure_jpeg_compatible
+from .media import prepare_vinted_photo
 
 DATA_DIR = Path.home() / ".vinted-publisher" / "browser-data"
 
@@ -271,7 +271,7 @@ async def _recreate_listing(
     await _accept_cookies(page)
     await asyncio.sleep(random.uniform(2, 4))
 
-    photos = data["photo_paths"]
+    photos = [prepare_vinted_photo(p) for p in data["photo_paths"]][:MAX_PHOTOS]
     await page.locator('[data-testid="add-photos-input"]').set_input_files([str(p) for p in photos])
     await asyncio.sleep(3 + 1.5 * len(photos))
 
@@ -986,7 +986,7 @@ async def _create_listing(
         raise ListingFormError("Campi obbligatori mancanti per Vinted: " + ", ".join(missing) + ". Completali nell'editor.")
 
     use_headed = default_headed() if headed is None else headed
-    compatible_photos = [ensure_jpeg_compatible(p) for p in photos][:MAX_PHOTOS]
+    compatible_photos = [prepare_vinted_photo(p) for p in photos][:MAX_PHOTOS]
 
     def step_msg(msg: str):
         if progress_cb:
