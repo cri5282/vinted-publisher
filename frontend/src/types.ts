@@ -79,7 +79,6 @@ export interface InventoryItem {
   listing_id: string | null;
   processed_at: string;
   barcode_info?: BarcodeInfo | null;
-  visual_search?: SavedVisualSearch | null;
   detected_barcode?: string | null;
   detected_query?: string | null;
   detected_query_kind?: string | null;
@@ -252,17 +251,6 @@ export interface VisualSearchResponse {
   };
   image_url: string;
   hint?: string;
-}
-
-export interface SavedVisualSearch {
-  provider: string | null;
-  providers_tried?: string[];
-  photo_filename: string;
-  best_guesses: string[];
-  entities: { description: string; score?: number | null }[];
-  matches: VisualMatch[];
-  selected_url?: string | null;
-  searched_at: string;
 }
 
 export interface ImportUrlResponse {

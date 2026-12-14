@@ -204,19 +204,10 @@ export function App() {
     };
   }, [config, notify, refreshAll]);
 
-  async function handleStartScan(folders?: string[], productType?: string | null, forceAi = false) {
+  async function handleStartScan(folders?: string[], productType?: string | null) {
     try {
-      await api.startScan(config, folders, {
-        product_type: productType ?? null,
-        force_ai: forceAi,
-      });
-      notify(
-        forceAi
-          ? "Rianalisi Gemini AI avviata."
-          : folders?.length
-            ? "Ricerca automatica e analisi avviate."
-            : "Scansione e analisi automatica avviate.",
-      );
+      await api.startScan(config, folders, { product_type: productType ?? null });
+      notify(folders?.length ? "Ricerca barcode e analisi AI avviate." : "Scansione e analisi AI avviate.");
     } catch (e) {
       notify(e instanceof ApiError ? e.message : "Impossibile avviare la scansione.", "err");
     }
@@ -720,7 +711,7 @@ export function App() {
           setEditingItem(updated);
           refreshAll();
         }}
-        onAnalyzeSingle={(folder, ptype) => handleStartScan([folder], ptype, true)}
+        onAnalyzeSingle={(folder, ptype) => handleStartScan([folder], ptype)}
         onResearchBarcode={handleResearchBarcode}
         onNotify={notify}
       />

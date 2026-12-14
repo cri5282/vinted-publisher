@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import shutil
 from typing import Any
-from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -58,12 +57,10 @@ from .trash import (
     restore_from_trash,
 )
 from .visual_search import (
-    auto_visual_search_photo,
     build_external_lens_urls,
     build_listing_from_report,
     configured_visual_providers,
     fetch_product_metadata_zero_token,
-    rank_visual_matches,
     search_photo_visually,
 )
 from .watcher import SyncWatcher
@@ -116,7 +113,6 @@ class ScanJobRequest(BaseModel):
     folders: list[str] | None = None
     product_type: str | None = None
     barcode_overrides: dict[str, str] | None = None
-    force_ai: bool = False
 
 
 class BarcodeActionRequest(BaseModel):
@@ -226,58 +222,12 @@ def create_app(
     origins = allowed_origins if allowed_origins is not None else _parse_origins(os.getenv("ALLOWED_ORIGINS"))
     frontend_dist = dist_dir if dist_dir is not None else DEFAULT_DIST_DIR
 
-    last_public_origin: dict[str, str] = {"value": ""}
-    _local_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "testserver"}
-
-    def _is_public_origin(origin_url: str) -> bool:
-        try:
-            parsed = urlparse(origin_url)
-            host = (parsed.hostname or "").lower()
-            return (
-                parsed.scheme in {"http", "https"}
-                and bool(host)
-                and host not in _local_hosts
-                and not host.startswith("127.")
-            )
-        except Exception:
-            return False
-
-    def _media_query(resource: str, ttl_seconds: int = 3600) -> str:
-        token = get_web_token()
-        if not token:
-            return ""
-        return f"mt={sign_media_token(token, resource, ttl_seconds=ttl_seconds)}"
-
-    def _resolve_background_public_origin() -> str:
-        configured = (os.getenv("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
-        if configured:
-            return configured
-        novnc_url = (os.getenv("NOVNC_PUBLIC_URL") or "").strip()
-        if novnc_url:
-            try:
-                parsed = urlparse(novnc_url)
-                host = (parsed.hostname or "").lower()
-                if parsed.scheme in {"http", "https"} and host and host not in _local_hosts and not host.startswith("127."):
-                    return f"{parsed.scheme}://{host}"
-            except Exception:
-                pass
-        return last_public_origin["value"]
-
-    def _background_photo_public_url(folder: str, filename: str) -> str | None:
-        origin = _resolve_background_public_origin()
-        if not origin:
-            return None
-        mq = _media_query(f"photo:{folder}/{filename}", ttl_seconds=900)
-        q_str = f"?web=1&{mq}" if mq else "?web=1"
-        return f"{origin}/api/media/photo/{folder}/{filename}{q_str}"
-
     jobs = JobManager(
         sync_dir_fn=get_sync_dir,
         state_fn=get_state,
         domain_fn=get_domain,
         api_key_fn=get_api_key,
         style_limit_fn=get_style_limit,
-        photo_public_url_fn=_background_photo_public_url,
     )
     remote_login = RemoteLoginManager(jobs.browser_lock)
     watcher = SyncWatcher(
@@ -299,7 +249,6 @@ def create_app(
     app = FastAPI(title="Vinted Publisher API", version="0.3.0", lifespan=lifespan)
     app.state.watcher = watcher
     app.state.jobs = jobs
-    app.state.resolve_background_public_origin = _resolve_background_public_origin
 
     import inspect
 
@@ -349,6 +298,12 @@ def create_app(
             return
         raise HTTPException(status_code=401, detail="Accesso media non autorizzato.")
 
+    def _media_query(resource: str, ttl_seconds: int = 3600) -> str:
+        token = get_web_token()
+        if not token:
+            return ""
+        return f"mt={sign_media_token(token, resource, ttl_seconds=ttl_seconds)}"
+
     def _resolve_public_origin(request: Request) -> str:
         configured = (os.getenv("PUBLIC_API_BASE_URL") or "").strip().rstrip("/")
         if configured:
@@ -359,10 +314,7 @@ def create_app(
         host = xf_host or request.headers.get("host") or request.url.netloc
         if not host:
             return ""
-        origin = f"{scheme}://{host}".rstrip("/")
-        if _is_public_origin(origin):
-            last_public_origin["value"] = origin
-        return origin
+        return f"{scheme}://{host}".rstrip("/")
 
     def _serialize_item(folder: str, rec: dict[str, Any] | None, sync: Path) -> dict[str, Any]:
         photos = resolve_folder_photos(sync, folder)
@@ -396,14 +348,12 @@ def create_app(
             listing_id = rec.get("listing_id")
             processed_at = rec.get("processed_at", "")
             barcode_info = rec.get("barcode_info")
-            visual_search_rec = rec.get("visual_search")
         else:
             status = "new"
             listing_data = None
             listing_id = None
             processed_at = ""
             barcode_info = None
-            visual_search_rec = None
 
         hint = read_folder_hint(sync, folder)
         stored_query = (barcode_info or {}).get("query") or (barcode_info or {}).get("barcode")
@@ -435,7 +385,6 @@ def create_app(
             "listing_id": listing_id,
             "processed_at": processed_at,
             "barcode_info": barcode_info,
-            "visual_search": visual_search_rec,
             "detected_barcode": detected_barcode,
             "detected_query": det_q[0] if det_q else None,
             "detected_query_kind": det_q[1] if det_q else None,
@@ -527,8 +476,7 @@ def create_app(
     # --- Overview ---
 
     @app.get("/api/overview", dependencies=[Depends(require_auth)])
-    def overview(request: Request):
-        _resolve_public_origin(request)
+    def overview():
         items = _collect_all_items()
         counts = {
             "total": len(items),
@@ -1113,51 +1061,23 @@ def create_app(
             }
 
         try:
-            if requested_provider.strip():
-                res = search_photo_visually(
-                    path,
-                    public_image_url=image_url,
-                    provider=requested_provider.strip(),
-                )
-                ranked_matches = rank_visual_matches(res.get("matches", []))
-            else:
-                res = auto_visual_search_photo(
-                    path,
-                    public_image_url=image_url,
-                )
-                attempts = res.get("attempts") or []
-                if not res.get("matches") and attempts and all(not a.get("ok") for a in attempts):
-                    raise RuntimeError(attempts[-1].get("error") or "Ricerca visiva fallita.")
-                ranked_matches = res.get("matches", [])
+            res = search_photo_visually(
+                path,
+                public_image_url=image_url,
+                provider=requested_provider.strip() or None,
+            )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         except Exception as e:
             raise HTTPException(status_code=502, detail=f"Errore ricerca visiva: {e}")
 
-        state = get_state()
-        existing = state.get_processed(folder)
-        prev_selected = (existing.get("visual_search") or {}).get("selected_url") if existing else None
-        saved_vs = {
-            "provider": res.get("provider"),
-            "providers_tried": res.get("providers_tried") or ([res["provider"]] if res.get("provider") else []),
-            "photo_filename": filename,
-            "best_guesses": res.get("best_guesses", []),
-            "entities": res.get("entities", []),
-            "matches": ranked_matches,
-            "selected_url": prev_selected,
-            "searched_at": res.get("searched_at") or datetime.now().isoformat(),
-        }
-        if existing is not None:
-            state.update(folder, visual_search=saved_vs)
-
         return {
             "configured": True,
             "available_providers": available,
-            "provider": res.get("provider"),
+            "provider": res["provider"],
             "best_guesses": res.get("best_guesses", []),
             "entities": res.get("entities", []),
-            "matches": ranked_matches,
-            "visual_search": saved_vs,
+            "matches": res.get("matches", []),
             "external_urls": external_urls,
             "image_url": image_url,
         }
@@ -1217,17 +1137,11 @@ def create_app(
         cur_status = existing.get("status") if existing else "new"
         next_status: Status | None = Status.ANALYZED if cur_status in ("new", Status.PENDING.value, None, "") else None
 
-        next_vs: dict[str, Any] | None = None
-        if existing and isinstance(existing.get("visual_search"), dict):
-            next_vs = dict(existing["visual_search"])
-            next_vs["selected_url"] = raw_input
-
         updated = state.update(
             folder,
             status=next_status,
             listing_data=new_ld,
             barcode_info=report,
-            visual_search=next_vs,
         )
         return {
             "imported": True,
@@ -1284,7 +1198,6 @@ def create_app(
                 body.folders,
                 barcode_overrides=body.barcode_overrides,
                 product_type=body.product_type,
-                force_ai=body.force_ai,
             )
             return {"job": job}
         except JobBusyError as e:

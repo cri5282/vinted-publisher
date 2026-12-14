@@ -372,11 +372,7 @@ export const api = {
   startScan: (
     cfg: ServerConfig,
     folders?: string[],
-    opts?: {
-      product_type?: string | null;
-      barcode_overrides?: Record<string, string> | null;
-      force_ai?: boolean;
-    },
+    opts?: { product_type?: string | null; barcode_overrides?: Record<string, string> | null },
   ) =>
     request<{ job: JobRecord }>(cfg, "/api/jobs/scan", {
       method: "POST",
@@ -384,7 +380,6 @@ export const api = {
         folders: folders ?? null,
         product_type: opts?.product_type ?? null,
         barcode_overrides: opts?.barcode_overrides ?? null,
-        force_ai: Boolean(opts?.force_ai),
       }),
     }),
   startPublish: (cfg: ServerConfig, folders: string[], draft: boolean) =>

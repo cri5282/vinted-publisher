@@ -323,7 +323,7 @@ def detect_best_code_in_photos(photos: list[Path]) -> dict[str, Any] | None:
         codes = detect_codes_in_image(p)
         if not codes:
             continue
-        top = {**codes[0], "filename": p.name}
+        top = codes[0]
         if best is None or top["priority"] < best["priority"]:
             best = top
         if best["priority"] == 0:
