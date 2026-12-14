@@ -10,7 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from . import ai, barcode, browser
+from . import ai, barcode, browser, visual_search
 from .inbox import detect_best_code_in_photos, process_inbox
 from .media import draft_screenshot_path, ordered_photos, read_folder_hint, resolve_folder_photos
 from .models import ListingData, StateStore, Status
@@ -32,12 +32,14 @@ class JobManager:
         domain_fn: Callable[[], str],
         api_key_fn: Callable[[], str],
         style_limit_fn: Callable[[], int],
+        photo_public_url_fn: Callable[[str, str], str | None] | None = None,
     ):
         self._sync_dir_fn = sync_dir_fn
         self._state_fn = state_fn
         self._domain_fn = domain_fn
         self._api_key_fn = api_key_fn
         self._style_limit_fn = style_limit_fn
+        self._photo_public_url_fn = photo_public_url_fn
 
         self.browser_lock = threading.Lock()
         self._meta_lock = threading.Lock()
@@ -174,6 +176,7 @@ class JobManager:
         *,
         barcode_overrides: dict[str, str] | None = None,
         product_type: str | None = None,
+        force_ai: bool = False,
         source: str = "manual",
     ) -> dict[str, Any]:
         return self._launch(
@@ -181,12 +184,14 @@ class JobManager:
             {
                 "folders": folders,
                 "product_type": product_type,
+                "force_ai": force_ai,
                 "source": source,
             },
             lambda: self._run_scan(
                 folders,
                 barcode_overrides=barcode_overrides,
                 product_type=product_type,
+                force_ai=force_ai,
             ),
         )
 
@@ -220,13 +225,14 @@ class JobManager:
         *,
         barcode_overrides: dict[str, str] | None = None,
         product_type: str | None = None,
+        force_ai: bool = False,
     ) -> dict[str, Any]:
         sync_dir = self._sync_dir_fn()
         if not sync_dir.exists():
             raise RuntimeError(f"Cartella SYNC_DIR non trovata: {sync_dir}")
 
         api_key = self._api_key_fn()
-        if not api_key:
+        if not api_key and not visual_search.auto_visual_search_enabled():
             raise RuntimeError("GEMINI_API_KEY non configurata in .env sul server Oracle.")
 
         state = self._state_fn()
@@ -287,6 +293,7 @@ class JobManager:
 
             classified = barcode.classify_lookup_query(candidate_raw, allow_generic=is_explicit)
             barcode_info = prev_rec.get("barcode_info")
+            best_local: dict[str, Any] | None = None
 
             # 0-token local barcode/QR check inside folder photos (strictly prioritizing 1D barcode > QR)
             if not classified and not folder.lower().startswith(("senza-etichetta", "no-code")):
@@ -332,6 +339,111 @@ class JobManager:
                 except Exception:
                     pass
 
+            barcode_found = bool(barcode_info and barcode_info.get("found"))
+            should_auto_visual = (
+                (not force_ai)
+                and visual_search.auto_visual_search_enabled()
+                and (not classified or not barcode_found)
+            )
+            visual_record: dict[str, Any] | None = prev_rec.get("visual_search")
+            existing_ld = (
+                ListingData.from_dict(prev_rec["listing_data"])
+                if prev_rec.get("listing_data")
+                else None
+            )
+
+            if should_auto_visual:
+                skip_files = (
+                    {best_local["filename"]}
+                    if (best_local and best_local.get("filename"))
+                    else set()
+                )
+                chosen_photo = visual_search.pick_product_photo_for_visual(
+                    photos,
+                    photo_order=existing_ld.photo_order if existing_ld else None,
+                    skip_filenames=skip_files,
+                )
+                if chosen_photo:
+                    self._emit(
+                        "scan_item",
+                        index=idx,
+                        total=total,
+                        folder=folder,
+                        state="work",
+                        stage="visual",
+                        barcode=query_str,
+                        query=query_str,
+                        query_kind=query_kind or "NO_LABEL",
+                        message="Ricerca visiva automatica (Vision → Lens, 0 token)...",
+                    )
+                    pub_url = (
+                        self._photo_public_url_fn(folder, chosen_photo.name)
+                        if self._photo_public_url_fn
+                        else None
+                    )
+                    try:
+                        vis_res = visual_search.auto_visual_search_photo(
+                            chosen_photo,
+                            public_image_url=pub_url,
+                        )
+                    except Exception:
+                        vis_res = None
+
+                    if vis_res:
+                        vis_report, selected_url = visual_search.build_report_from_visual_search(vis_res)
+                        visual_record = {
+                            "provider": vis_res.get("provider"),
+                            "providers_tried": vis_res.get("providers_tried", []),
+                            "photo_filename": chosen_photo.name,
+                            "best_guesses": vis_res.get("best_guesses", []),
+                            "entities": vis_res.get("entities", []),
+                            "matches": vis_res.get("matches", []),
+                            "selected_url": selected_url,
+                            "searched_at": vis_res.get("searched_at") or datetime.now().isoformat(),
+                        }
+                        if vis_report is not None and vis_report.get("found"):
+                            listing = visual_search.build_listing_from_report(
+                                vis_report,
+                                templates=templates,
+                                existing=existing_ld,
+                                forced_product_type=product_type,
+                                overwrite=True,
+                            )
+                            if existing_ld and existing_ld.photo_order:
+                                listing.photo_order = list(existing_ld.photo_order)
+                            state.reload()
+                            state.mark(
+                                folder,
+                                Status.ANALYZED,
+                                listing_data=listing,
+                                barcode_info=vis_report,
+                                visual_search=visual_record,
+                            )
+                            ok += 1
+                            prov_label = (
+                                "Google Lens"
+                                if vis_res.get("provider") in {"serpapi", "searchapi"}
+                                else "Google Vision"
+                            )
+                            self._emit(
+                                "scan_item",
+                                index=idx,
+                                total=total,
+                                folder=folder,
+                                state="ok",
+                                title=listing.title,
+                                price=listing.price,
+                                product_type=listing.product_type,
+                                barcode=vis_report.get("barcode"),
+                                query=vis_report.get("query"),
+                                query_kind="VISUAL_MATCH",
+                                barcode_found=True,
+                                tokens_used=0,
+                                visual_provider=vis_res.get("provider"),
+                                message=f"Identificato via {prov_label} (0 token)",
+                            )
+                            continue
+
             no_label = not bool(classified)
             found_label = (
                 f" ({barcode_info['product_name'][:40]})"
@@ -355,6 +467,8 @@ class JobManager:
                 ),
             )
             try:
+                if not api_key:
+                    raise RuntimeError("Ricerca visiva senza riscontro e GEMINI_API_KEY non configurata in .env.")
                 web_sources: list[dict[str, str]] = []
                 listing = ai.analyze_and_generate(
                     photos,
@@ -379,7 +493,13 @@ class JobManager:
                         "searched_at": datetime.now().isoformat(),
                     }
                 state.reload()
-                state.mark(folder, Status.ANALYZED, listing_data=listing, barcode_info=barcode_info)
+                state.mark(
+                    folder,
+                    Status.ANALYZED,
+                    listing_data=listing,
+                    barcode_info=barcode_info,
+                    visual_search=visual_record,
+                )
                 ok += 1
                 self._emit(
                     "scan_item",
@@ -400,7 +520,18 @@ class JobManager:
                 errors += 1
                 state.reload()
                 if not state.is_processed(folder):
-                    state.mark(folder, Status.PENDING, barcode_info=barcode_info)
+                    state.mark(
+                        folder,
+                        Status.PENDING,
+                        barcode_info=barcode_info,
+                        visual_search=visual_record,
+                    )
+                elif visual_record is not None:
+                    state.update(
+                        folder,
+                        barcode_info=barcode_info,
+                        visual_search=visual_record,
+                    )
                 self._emit("scan_item", index=idx, total=total, folder=folder, state="err", message=str(e))
 
         return {"total": total, "ok": ok, "errors": errors}

@@ -12,6 +12,7 @@ from .inbox import has_root_syncthing_temp, process_inbox, root_inbox_signature
 from .jobs import JobBusyError, JobManager
 from .media import HINT_EXTS, IMAGE_EXTS
 from .models import StateStore
+from .visual_search import auto_visual_search_enabled
 
 
 def _has_syncthing_temp_files(folder_path: Path) -> bool:
@@ -179,7 +180,7 @@ class SyncWatcher:
                 with self._lock:
                     self._root_pending = None
 
-        if not self._api_key_fn():
+        if not self._api_key_fn() and not auto_visual_search_enabled():
             return []
 
         state = self._state_fn()

@@ -4,6 +4,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   ImagePlus,
@@ -49,11 +51,19 @@ import { PhotoLightbox, type LightboxPhoto } from "./PhotoLightbox";
 import { StatusBadge } from "./StatusBadge";
 
 function lookupKindLabel(kind: string): string {
+  if (kind === "VISUAL_MATCH") return "Ricerca visiva (0 token)";
   if (kind === "NO_LABEL") return "Senza etichetta";
   if (kind === "QR_URL") return "Link / pagina prodotto";
   if (kind === "QR_CODE") return "Codice QR verificato";
   if (kind === "PRODUCT_NAME") return "Ricerca web verificata";
   return `${kind} verificato`;
+}
+
+function visualProviderLabel(provider: string | null | undefined): string {
+  if (provider === "google_vision") return "Google Vision";
+  if (provider === "serpapi") return "Google Lens (SerpApi)";
+  if (provider === "searchapi") return "Google Lens (SearchAPI)";
+  return "Ricerca visiva";
 }
 
 interface ItemEditorDrawerProps {
@@ -113,6 +123,7 @@ export function ItemEditorDrawer({
   const [visualBusy, setVisualBusy] = useState(false);
   const [visualResult, setVisualResult] = useState<VisualSearchResponse | null>(null);
   const [visualError, setVisualError] = useState<string | null>(null);
+  const [showSavedVisual, setShowSavedVisual] = useState(false);
   const [importUrlInput, setImportUrlInput] = useState("");
   const [importBusy, setImportBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +134,7 @@ export function ItemEditorDrawer({
     setVisualPhoto(null);
     setVisualResult(null);
     setVisualError(null);
+    setShowSavedVisual(false);
     setImportUrlInput("");
   }, [itemFolder]);
 
@@ -173,12 +185,12 @@ export function ItemEditorDrawer({
     }
   }
 
-  function handleOpenVisualSearch(photo: PhotoItem) {
+  function handleOpenVisualSearch(photo: PhotoItem, forcedProvider?: string | null) {
     setVisualPhoto(photo);
     setVisualError(null);
     setVisualResult(null);
-    if (visualSearchProviders.length > 0) {
-      void runInAppVisualSearch(photo);
+    if (visualSearchProviders.length > 0 || forcedProvider) {
+      void runInAppVisualSearch(photo, forcedProvider);
     }
   }
 
@@ -701,19 +713,35 @@ export function ItemEditorDrawer({
                           </span>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        disabled={visualBusy}
-                        onClick={() => runInAppVisualSearch(visualPhoto)}
-                      >
-                        {visualBusy ? (
-                          <Loader2 size={14} className="animate-spin" />
-                        ) : (
-                          <Search size={14} strokeWidth={1.75} />
-                        )}
-                        {visualResult ? "Ripeti ricerca in-app" : "Cerca in-app (0 token)"}
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={visualBusy}
+                          onClick={() => runInAppVisualSearch(visualPhoto)}
+                        >
+                          {visualBusy ? (
+                            <Loader2 size={14} className="animate-spin" />
+                          ) : (
+                            <Search size={14} strokeWidth={1.75} />
+                          )}
+                          {visualResult ? "Ripeti ricerca in-app" : "Cerca in-app (0 token)"}
+                        </button>
+                        {visualResult &&
+                          visualSearchProviders
+                            .filter((p) => p !== visualResult.provider)
+                            .map((alt) => (
+                              <button
+                                key={alt}
+                                type="button"
+                                className="btn btn-subtle btn-sm"
+                                disabled={visualBusy}
+                                onClick={() => runInAppVisualSearch(visualPhoto, alt)}
+                              >
+                                Prova {visualProviderLabel(alt)}
+                              </button>
+                            ))}
+                      </div>
                     </div>
 
                     {visualError && (
@@ -832,11 +860,198 @@ export function ItemEditorDrawer({
               )}
             </section>
 
+            {/* Saved Automatic Visual Search Results (collapsed by default: inspect only if needed) */}
+            {item.visual_search && !visualPhoto && (() => {
+              const sv = item.visual_search;
+              const matchedPhoto =
+                item.photos.find((p) => p.filename === sv.photo_filename) || orderedPhotos[0];
+              return (
+                <section className="paper-card p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <ScanSearch size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                      <h3 className="font-display text-sm font-bold">Ricerca visiva automatica</h3>
+                      <span
+                        className="rounded-full px-2.5 py-0.5 text-[11px] font-bold"
+                        style={
+                          sv.matches.length > 0
+                            ? { background: "var(--ok-soft)", color: "var(--ok)" }
+                            : { background: "var(--tag)", color: "var(--muted)" }
+                        }
+                      >
+                        {visualProviderLabel(sv.provider)} · {sv.matches.length} risultati · 0 token
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm shrink-0"
+                      onClick={() => setShowSavedVisual((v) => !v)}
+                    >
+                      {showSavedVisual ? (
+                        <>
+                          Nascondi <ChevronUp size={14} strokeWidth={1.75} />
+                        </>
+                      ) : (
+                        <>
+                          {sv.matches.length > 0 ? "Cambia risultato" : "Dettagli"}
+                          <ChevronDown size={14} strokeWidth={1.75} />
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {showSavedVisual && (
+                    <div className="space-y-3 border-t pt-3" style={{ borderColor: "var(--line)" }}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span style={{ color: "var(--muted)" }}>
+                          Foto usata: <code className="font-mono">{sv.photo_filename}</code>
+                        </span>
+                        {matchedPhoto && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <a
+                              href={buildGoogleLensUrl(config, matchedPhoto)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="btn btn-ghost btn-sm"
+                            >
+                              <ScanSearch size={13} strokeWidth={1.75} />
+                              Apri su Google Lens
+                              <ExternalLink size={11} strokeWidth={1.75} />
+                            </a>
+                            {visualSearchProviders
+                              .filter((p) => p !== sv.provider)
+                              .map((alt) => (
+                                <button
+                                  key={alt}
+                                  type="button"
+                                  className="btn btn-subtle btn-sm"
+                                  disabled={visualBusy}
+                                  onClick={() => handleOpenVisualSearch(matchedPhoto, alt)}
+                                >
+                                  Prova anche su {visualProviderLabel(alt)}
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {sv.best_guesses.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-bold" style={{ color: "var(--muted)" }}>
+                            Ipotesi:
+                          </span>
+                          {sv.best_guesses.map((guess) => (
+                            <button
+                              key={guess}
+                              type="button"
+                              onClick={() => setBarcodeInput(guess)}
+                              title="Copia nel campo ricerca prodotto"
+                              className="rounded-full border px-2.5 py-0.5 text-[11px] font-bold hover:opacity-80"
+                              style={{
+                                borderColor: "var(--line)",
+                                background: "var(--surface)",
+                                color: "var(--ink)",
+                              }}
+                            >
+                              {guess}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {sv.matches.length === 0 ? (
+                        <p className="text-xs" style={{ color: "var(--muted)" }}>
+                          Nessuna pagina e-commerce trovata automaticamente: puoi aprire Google Lens esterno qui sopra oppure provare un altro provider.
+                        </p>
+                      ) : (
+                        <ul className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                          {sv.matches.map((m) => {
+                            const isSelected = Boolean(sv.selected_url && m.url === sv.selected_url);
+                            return (
+                              <li
+                                key={m.url}
+                                className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border p-2.5"
+                                style={{
+                                  borderColor: isSelected ? "var(--ok)" : "var(--line)",
+                                  background: "var(--surface)",
+                                }}
+                              >
+                                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                  {m.thumbnail && (
+                                    <img
+                                      src={m.thumbnail}
+                                      alt=""
+                                      loading="lazy"
+                                      className="h-11 w-11 shrink-0 rounded border object-cover"
+                                      style={{ borderColor: "var(--line)" }}
+                                    />
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <p className="line-clamp-2 text-xs font-bold leading-snug">
+                                      {m.title}
+                                    </p>
+                                    <div
+                                      className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px]"
+                                      style={{ color: "var(--muted)" }}
+                                    >
+                                      <span>{m.source}</span>
+                                      {m.price && (
+                                        <span className="font-bold" style={{ color: "var(--ink)" }}>
+                                          · {m.price}
+                                        </span>
+                                      )}
+                                      <a
+                                        href={m.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-0.5 underline"
+                                        style={{ color: "var(--thread)" }}
+                                      >
+                                        Apri <ExternalLink size={10} />
+                                      </a>
+                                    </div>
+                                  </div>
+                                </div>
+                                {isSelected ? (
+                                  <span
+                                    className="rounded-full px-2.5 py-1 text-[11px] font-bold shrink-0"
+                                    style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                                  >
+                                    Usato
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={importBusy}
+                                    className="btn btn-primary btn-sm shrink-0"
+                                    onClick={() => handleImportFromUrl(m.url, m.title)}
+                                  >
+                                    {importBusy ? (
+                                      <Loader2 size={13} className="animate-spin" />
+                                    ) : (
+                                      <Link2 size={13} strokeWidth={1.75} />
+                                    )}
+                                    Usa questo (0 token)
+                                  </button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
             {/* Barcode / QR / Product Deep Research Dossier */}
             <section className="paper-card p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  {(item.barcode_info?.kind || item.detected_query_kind) === "QR_URL" ||
+                  {(item.barcode_info?.kind || item.detected_query_kind) === "VISUAL_MATCH" ? (
+                    <ScanSearch size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  ) : (item.barcode_info?.kind || item.detected_query_kind) === "QR_URL" ||
                   (item.barcode_info?.kind || item.detected_query_kind) === "QR_CODE" ? (
                     <QrCode size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
                   ) : (item.barcode_info?.kind || item.detected_query_kind) === "PRODUCT_NAME" ? (

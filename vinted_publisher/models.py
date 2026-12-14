@@ -108,6 +108,7 @@ class StateStore:
         listing_data: ListingData | None = None,
         listing_id: str | None = None,
         barcode_info: dict[str, Any] | None = None,
+        visual_search: dict[str, Any] | None = None,
     ):
         prev = self._data["processed"].get(folder) or {}
         record = {
@@ -119,6 +120,9 @@ class StateStore:
         effective_barcode = barcode_info if barcode_info is not None else prev.get("barcode_info")
         if effective_barcode is not None:
             record["barcode_info"] = effective_barcode
+        effective_visual = visual_search if visual_search is not None else prev.get("visual_search")
+        if effective_visual is not None:
+            record["visual_search"] = effective_visual
         self._data["processed"][folder] = record
         self.save()
 
@@ -130,6 +134,7 @@ class StateStore:
         listing_data: ListingData | None = None,
         listing_id: str | None = None,
         barcode_info: dict[str, Any] | None = None,
+        visual_search: dict[str, Any] | None = None,
     ) -> dict:
         existing = self._data["processed"].get(folder) or {
             "status": Status.PENDING.value,
@@ -145,6 +150,8 @@ class StateStore:
             existing["listing_id"] = listing_id
         if barcode_info is not None:
             existing["barcode_info"] = barcode_info
+        if visual_search is not None:
+            existing["visual_search"] = visual_search
         existing["processed_at"] = datetime.now().isoformat()
         self._data["processed"][folder] = existing
         self.save()
