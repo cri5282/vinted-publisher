@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { Loader2, Plus, RefreshCw, RotateCcw, Save, Square, Trash2 } from "lucide-react";
+import { ListChecks, Loader2, Plus, RefreshCw, RotateCcw, Save, Square, Trash2 } from "lucide-react";
 import { SeamProgress } from "../components/SeamProgress";
 import type {
   JobEvent,
@@ -20,6 +20,7 @@ interface StileViewProps {
   onStopJob: () => void;
   onSaveTemplates: (tpl: TemplatesConfig) => Promise<void>;
   onResetTemplates: () => Promise<void>;
+  onOpenStandardize: () => void;
 }
 
 const TONES: { id: TemplatesConfig["tone"]; label: string; hint: string }[] = [
@@ -37,6 +38,7 @@ export function StileView({
   onStopJob,
   onSaveTemplates,
   onResetTemplates,
+  onOpenStandardize,
 }: StileViewProps) {
   const [draft, setDraft] = useState<TemplatesConfig | null>(templates);
   const [saving, setSaving] = useState(false);
@@ -187,11 +189,27 @@ export function StileView({
                   className="rounded-lg border p-4 space-y-3"
                   style={{ borderColor: "var(--line)", background: "var(--surface)" }}
                 >
-                  <div>
-                    <h3 className="font-display text-sm font-bold">Formato titolo (profilo lineare)</h3>
-                    <p className="text-xs" style={{ color: "var(--muted)" }}>
-                      Ogni nuovo annuncio e importazione segue questo schema uniforme (senza taglia, condizioni o fronzoli nel titolo).
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-sm font-bold">Formato titolo (profilo lineare)</h3>
+                      <p className="text-xs" style={{ color: "var(--muted)" }}>
+                        Ogni nuovo annuncio e importazione segue questo schema uniforme (senza taglia, condizioni o fronzoli nel titolo).
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-subtle btn-sm"
+                      disabled={saving}
+                      onClick={async () => {
+                        if (draft && templates && JSON.stringify(draft) !== JSON.stringify(templates)) {
+                          await handleSave();
+                        }
+                        onOpenStandardize();
+                      }}
+                    >
+                      <ListChecks size={14} strokeWidth={1.75} />
+                      Omologa articoli in Armadio
+                    </button>
                   </div>
                   <div className="grid gap-3 sm:grid-cols-2">
                     <div>

@@ -186,19 +186,61 @@ def test_barcode_extraction_and_templates_api(tmp_path: Path):
 
 
 def test_uniform_title_formatting_and_prompt_block():
-    from vinted_publisher.templates import build_template_prompt_block, format_listing_title
+    from vinted_publisher.templates import (
+        build_template_prompt_block,
+        format_listing_description,
+        format_listing_title,
+    )
     from vinted_publisher.visual_search import build_listing_from_report
 
     assert format_listing_title("Polo Bianca", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
     assert format_listing_title("Conte Of Florence - Polo Bianca", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
     assert format_listing_title("Polo Bianca Conte of Florence", "Conte Of Florence") == "Conte Of Florence - Polo Bianca"
     assert (
-        format_listing_title("French Avenue Forbidden Fruit 100ml", "French Avenue")
-        == "French Avenue - Forbidden Fruit 100ml"
+        format_listing_title("French Avenue Forbidden Fruit Extrait de Parfum 100ml", "French Avenue", size="100ml")
+        == "French Avenue - Forbidden Fruit Extrait de Parfum 100ml"
     )
-    assert format_listing_title("polo bianca", "") == "Polo bianca"
+    assert (
+        format_listing_title("Maglione Tommy Jeans Uomo Taglia M a Righe Colorblock", "Tommy Jeans", size="M")
+        == "Tommy Jeans - Maglione a Righe Colorblock"
+    )
+    assert (
+        format_listing_title("Maglione Formy Studio Pugnale Snow Effect M", "Formy Studio", size="M")
+        == "Formy Studio - Maglione Pugnale Snow Effect"
+    )
+    assert (
+        format_listing_title("Vendo bellissima polo uomo bianca ottime condizioni!", "Conte Of Florence")
+        == "Conte Of Florence - Polo Bianca"
+    )
+    assert format_listing_title("polo bianca", "") == "Polo Bianca"
     assert format_listing_title("Polo Bianca", "Senza marca") == "Polo Bianca"
     assert format_listing_title("Polo Bianca", "Conte Of Florence", title_pattern="Marca | Prodotto") == "Conte Of Florence | Polo Bianca"
+
+    desc = format_listing_description(
+        {
+            "title": "Conte Of Florence - Polo Bianca",
+            "brand": "Conte Of Florence",
+            "size": "L",
+            "color": "Bianco",
+            "condition": "Ottime condizioni",
+            "description": "Polo estiva in cotone piqué ✨",
+        }
+    )
+    assert "✨" not in desc
+    assert "- Marca: Conte Of Florence" in desc
+    assert "- Taglia / Formato: L" in desc
+    assert "Spedizione rapida" in desc
+    # Idempotent: calling twice must not duplicate bullets or footer
+    assert format_listing_description(
+        {
+            "title": "Conte Of Florence - Polo Bianca",
+            "brand": "Conte Of Florence",
+            "size": "L",
+            "color": "Bianco",
+            "condition": "Ottime condizioni",
+            "description": desc,
+        }
+    ) == desc
 
     block = build_template_prompt_block(None)
     assert "Marca - Tipo Prodotto" in block
@@ -213,6 +255,120 @@ def test_uniform_title_formatting_and_prompt_block():
         }
     )
     assert ld.title == "Conte Of Florence - Polo Bianca"
+
+
+def test_bulk_standardize_armadio_items_endpoint(tmp_path: Path):
+    sync = tmp_path / "sync"
+    state_path = tmp_path / "state.json"
+    sync.mkdir()
+    for name in ("item_analyzed", "item_approved", "item_published", "item_skipped"):
+        d = sync / name
+        d.mkdir()
+        (d / "01.jpg").write_bytes(_make_jpeg_bytes())
+
+    state = StateStore(state_path)
+    state.mark(
+        "item_analyzed",
+        Status.ANALYZED,
+        ListingData(
+            title="Maglione Tommy Jeans Uomo Taglia M a Righe Colorblock",
+            description="Maglione in cotone con righe a contrasto.",
+            brand="Tommy Jeans",
+            size="M",
+            color="Blu",
+            condition="Ottime condizioni",
+            price=35.0,
+        ),
+    )
+    state.mark(
+        "item_approved",
+        Status.APPROVED,
+        ListingData(
+            title="Maglione Formy Studio Pugnale Snow Effect M",
+            description="Maglione girocollo effetto neve.",
+            brand="Formy Studio",
+            size="M",
+            condition="Nuovo senza cartellino",
+            price=45.0,
+        ),
+    )
+    state.mark(
+        "item_published",
+        Status.PUBLISHED,
+        ListingData(
+            title="Titolo gia su Vinted uomo M",
+            description="Gia pubblicato",
+            brand="Nike",
+            size="M",
+            price=25.0,
+        ),
+        listing_id="99999",
+    )
+    state.mark(
+        "item_skipped",
+        Status.SKIPPED,
+        ListingData(
+            title="Saltato uomo L",
+            description="Saltato",
+            brand="Zara",
+            size="L",
+            price=10.0,
+        ),
+    )
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    # 1. Dry-run previews only non-published, non-skipped items without mutating state
+    prev = client.post(
+        "/api/items/standardize",
+        headers=hdr,
+        json={"dry_run": True, "include_title": True, "include_description": True},
+    )
+    assert prev.status_code == 200
+    body = prev.json()
+    assert body["dry_run"] is True
+    assert body["tokens_used"] == 0
+    assert body["checked"] == 2
+    assert body["updated"] == 2
+    by_folder = {c["folder"]: c for c in body["changes"]}
+    assert by_folder["item_analyzed"]["new_title"] == "Tommy Jeans - Maglione a Righe Colorblock"
+    assert by_folder["item_approved"]["new_title"] == "Formy Studio - Maglione Pugnale Snow Effect"
+    assert "item_published" not in by_folder
+    assert "item_skipped" not in by_folder
+    # Still unchanged on disk after dry-run
+    assert client.get("/api/items/item_analyzed", headers=hdr).json()["listing_data"]["title"].startswith("Maglione Tommy")
+
+    # 2. Apply changes for real
+    applied = client.post(
+        "/api/items/standardize",
+        headers=hdr,
+        json={"dry_run": False, "include_title": True, "include_description": True},
+    )
+    assert applied.status_code == 200
+    assert applied.json()["updated"] == 2
+
+    it1 = client.get("/api/items/item_analyzed", headers=hdr).json()
+    assert it1["status"] == "analyzed"
+    assert it1["listing_data"]["title"] == "Tommy Jeans - Maglione a Righe Colorblock"
+    assert "- Marca: Tommy Jeans" in it1["listing_data"]["description"]
+    assert "Spedizione rapida" in it1["listing_data"]["description"]
+
+    it2 = client.get("/api/items/item_approved", headers=hdr).json()
+    assert it2["status"] == "approved"
+    assert it2["listing_data"]["title"] == "Formy Studio - Maglione Pugnale Snow Effect"
+
+    # Published & skipped items must remain untouched
+    assert client.get("/api/items/item_published", headers=hdr).json()["listing_data"]["title"] == "Titolo gia su Vinted uomo M"
+    assert client.get("/api/items/item_skipped", headers=hdr).json()["listing_data"]["title"] == "Saltato uomo L"
+
+    # 3. Second dry-run is idempotent -> 0 updates
+    again = client.post("/api/items/standardize", headers=hdr, json={"dry_run": True})
+    assert again.status_code == 200
+    assert again.json()["updated"] == 0
+    assert again.json()["unchanged"] == 2
+
 
 
 def test_sync_watcher_waits_for_syncthing_and_settle(tmp_path: Path):

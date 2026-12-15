@@ -220,7 +220,14 @@ def analyze_and_generate(
     ld = ListingData.from_dict(data)
 
     tpl_cfg = merge_templates(templates)
-    ld.title = format_listing_title(ld.title, ld.brand, title_pattern=tpl_cfg.get("title_pattern"))
+    ld.title = format_listing_title(
+        ld.title,
+        ld.brand,
+        title_pattern=tpl_cfg.get("title_pattern"),
+        size=ld.size,
+        gender=ld.gender,
+        use_emoji=bool(tpl_cfg.get("use_emoji", False)),
+    )
 
     # Ensure photo_order covers every valid index in photos[:total_photos] without duplicates
     valid_order: list[int] = []

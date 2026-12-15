@@ -18,6 +18,7 @@ import {
 } from "./api";
 import { ConnectionDialog } from "./components/ConnectionDialog";
 import { ItemEditorDrawer } from "./components/ItemEditorDrawer";
+import { StandardizeDialog } from "./components/StandardizeDialog";
 import { UploadDialog } from "./components/UploadDialog";
 import type {
   DryRunItem,
@@ -79,6 +80,7 @@ export function App() {
   const [connError, setConnError] = useState<{ message: string; isAuth: boolean } | null>(null);
   const [connOpen, setConnOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+  const [standardizeOpen, setStandardizeOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
   const [toast, setToast] = useState<{ msg: string; tone: "ok" | "err" } | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -547,6 +549,7 @@ export function App() {
               events={events}
               onRefresh={refreshAll}
               onOpenUpload={() => setUploadOpen(true)}
+              onOpenStandardize={() => setStandardizeOpen(true)}
               onSelectItem={(it) => setEditingItem(it)}
               onStartScan={handleStartScan}
               onStopJob={handleStopJob}
@@ -595,6 +598,7 @@ export function App() {
               onStopJob={handleStopJob}
               onSaveTemplates={handleSaveTemplates}
               onResetTemplates={handleResetTemplates}
+              onOpenStandardize={() => setStandardizeOpen(true)}
             />
           )}
 
@@ -689,6 +693,21 @@ export function App() {
             setEditingItem(newItem);
           }
         }}
+      />
+
+      <StandardizeDialog
+        open={standardizeOpen}
+        onOpenChange={setStandardizeOpen}
+        config={config}
+        onApplied={async (count) => {
+          notify(
+            count === 1
+              ? "1 articolo omologato al pattern del profilo."
+              : `${count} articoli omologati al pattern del profilo.`,
+          );
+          await refreshAll();
+        }}
+        onNotify={notify}
       />
 
       <ItemEditorDrawer

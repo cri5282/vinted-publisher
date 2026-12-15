@@ -12,6 +12,7 @@ import type {
   RemoteLoginStatus,
   ServerConfig,
   SessionInfo,
+  StandardizeItemsResponse,
   StyleResponse,
   TemplatesConfig,
   VisualSearchResponse,
@@ -230,6 +231,26 @@ export const api = {
       `/api/items/${encodeURIComponent(folder)}?delete_files=${deleteFiles ? "true" : "false"}`,
       { method: "DELETE" },
     ),
+  standardizeItems: (
+    cfg: ServerConfig,
+    payload: {
+      folders?: string[] | null;
+      statuses?: string[] | null;
+      include_title?: boolean;
+      include_description?: boolean;
+      dry_run?: boolean;
+    } = {},
+  ) =>
+    request<StandardizeItemsResponse>(cfg, "/api/items/standardize", {
+      method: "POST",
+      body: JSON.stringify({
+        folders: payload.folders ?? null,
+        statuses: payload.statuses ?? null,
+        include_title: payload.include_title ?? true,
+        include_description: payload.include_description ?? true,
+        dry_run: payload.dry_run ?? false,
+      }),
+    }),
   uploadPhotos: (cfg: ServerConfig, files: File[], folder?: string) => {
     const fd = new FormData();
     if (folder?.trim()) fd.append("folder", folder.trim());

@@ -1022,6 +1022,8 @@ export function ItemEditorDrawer({
                         form.title,
                         form.brand,
                         templates?.title_pattern,
+                        80,
+                        { size: form.size, gender: form.gender },
                       );
                       if (!formatted || formatted === form.title.trim()) return null;
                       return (

@@ -47,7 +47,7 @@ from .media import (
 from .models import ListingData, StateStore, Status
 from .remote_login import RemoteLoginManager
 from .scanner import scan_directory
-from .templates import DEFAULT_TEMPLATES
+from .templates import DEFAULT_TEMPLATES, standardize_listing_data
 from .trash import (
     delete_from_trash,
     empty_trash,
@@ -170,6 +170,14 @@ class ImportUrlRequest(BaseModel):
 
 
 class OptimizePhotosRequest(BaseModel):
+    dry_run: bool = False
+
+
+class StandardizeItemsRequest(BaseModel):
+    folders: list[str] | None = None
+    statuses: list[str] | None = None
+    include_title: bool = True
+    include_description: bool = True
     dry_run: bool = False
 
 
@@ -543,6 +551,83 @@ def create_app(
                 or needle in ((it.get("barcode_info") or {}).get("product_name") or "").lower()
             ]
         return {"items": items}
+
+    @app.post("/api/items/standardize", dependencies=[Depends(require_auth)])
+    def standardize_items(body: StandardizeItemsRequest | None = None):
+        req = body or StandardizeItemsRequest()
+        state = get_state()
+        tpl = state.get_templates()
+        processed = state.all_processed()
+
+        allowed_statuses = (
+            {s.strip() for s in req.statuses if s and s.strip()}
+            if req.statuses is not None
+            else {Status.ANALYZED.value, Status.APPROVED.value, Status.DRAFT.value}
+        )
+
+        target_folders: set[str] | None = None
+        if req.folders is not None:
+            validated: set[str] = set()
+            for raw_f in req.folders:
+                try:
+                    validated.add(validate_segment(raw_f))
+                except ValueError as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+            target_folders = validated
+
+        checked = 0
+        unchanged = 0
+        pending_updates: dict[str, dict[str, Any]] = {}
+        changes: list[dict[str, Any]] = []
+
+        for folder in sorted(processed.keys()):
+            if target_folders is not None and folder not in target_folders:
+                continue
+            rec = processed.get(folder) or {}
+            status = str(rec.get("status") or "")
+            if status not in allowed_statuses:
+                continue
+            ld = rec.get("listing_data")
+            if not isinstance(ld, dict):
+                continue
+
+            checked += 1
+            updated_ld, flags = standardize_listing_data(
+                ld,
+                tpl,
+                include_title=bool(req.include_title),
+                include_description=bool(req.include_description),
+            )
+            did_change = flags["title"] or flags["description"]
+            if did_change:
+                pending_updates[folder] = updated_ld
+                changes.append(
+                    {
+                        "folder": folder,
+                        "status": status,
+                        "brand": str(updated_ld.get("brand") or ""),
+                        "old_title": str(ld.get("title") or ""),
+                        "new_title": str(updated_ld.get("title") or ""),
+                        "title_changed": flags["title"],
+                        "description_changed": flags["description"],
+                    }
+                )
+            else:
+                unchanged += 1
+
+        updated_count = len(pending_updates)
+        if not req.dry_run and pending_updates:
+            state.batch_update_listing_data(pending_updates)
+
+        return {
+            "dry_run": bool(req.dry_run),
+            "checked": checked,
+            "updated": updated_count,
+            "unchanged": unchanged,
+            "tokens_used": 0,
+            "title_pattern": tpl.get("title_pattern", DEFAULT_TEMPLATES["title_pattern"]),
+            "changes": changes,
+        }
 
     @app.get("/api/items/{folder}", dependencies=[Depends(require_auth)])
     def get_item(folder: str):

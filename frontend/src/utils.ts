@@ -106,15 +106,109 @@ function titleSeparator(titlePattern?: string | null): string | null {
   return ` ${raw} `;
 }
 
+const MINOR_WORDS = new Set([
+  "a", "ad", "al", "alla", "allo", "ai", "agli", "alle",
+  "con", "da", "dal", "dalla", "dallo", "dai", "dagli", "dalle",
+  "de", "del", "della", "dello", "dei", "degli", "delle", "di", "du", "des",
+  "e", "ed", "fra", "il", "in", "la", "le", "lo", "gli",
+  "nel", "nella", "nello", "nei", "negli", "nelle",
+  "o", "per", "su", "sul", "sulla", "sullo", "sui", "sugli", "sulle",
+  "tra", "un", "una", "uno", "of", "and", "for", "the",
+]);
+
+const VOLUME_OR_UNIT_RE = /^\d+(?:[.,]\d+)?\s*(?:ml|cl|l|g|kg|oz|cm|mm|m|gb|tb|mb|w|v)$/i;
+
+function cleanTitleCase(text: string): string {
+  return text
+    .split(" ")
+    .filter(Boolean)
+    .map((word, idx) => {
+      if (/\d/.test(word)) return word;
+      const alpha = word.replace(/[^A-Za-zÀ-ÖØ-öø-ÿ]/g, "");
+      if (alpha && alpha.length >= 2 && alpha.length <= 4 && alpha === alpha.toUpperCase()) {
+        return word;
+      }
+      if (alpha.length > 1 && alpha.slice(1) !== alpha.slice(1).toLowerCase() && alpha !== alpha.toUpperCase()) {
+        return word;
+      }
+      const low = word.toLowerCase();
+      if (idx > 0 && MINOR_WORDS.has(low)) return low;
+      if (low.includes("'") && low.length > 2) {
+        const [head, tail] = low.split("'", 2);
+        return `${idx === 0 ? head.slice(0, 1).toUpperCase() + head.slice(1) : head}'${tail.slice(0, 1).toUpperCase() + tail.slice(1)}`;
+      }
+      return low.slice(0, 1).toUpperCase() + low.slice(1);
+    })
+    .join(" ");
+}
+
+function stripTitleClutter(text: string, size?: string | null): string {
+  let cleaned = text
+    .replace(
+      /(^|[^\p{L}\p{N}])(?:vendo|bellissim[oaie]|stupend[oaie]|perfett[oaie]|nuov[oaie]\s+con\s+cartellino|nuov[oaie]\s+senza\s+cartellino|ottime\s+condizioni|buone\s+condizioni|discrete\s+condizioni|come\s+nuov[oaie])(?=$|[^\p{L}\p{N}])/giu,
+      "$1 ",
+    )
+    .replace(
+      /(^|[^\p{L}\p{N}])(?:taglia|tg\.?)\s+(?:(?:it|eu|uk|us)\s*)?[a-z0-9/.\-+]{1,7}(?=$|[^\p{L}\p{N}])/giu,
+      "$1 ",
+    );
+
+  const noGender = cleaned.replace(
+    /(^|[^\p{L}\p{N}])(?:da\s+)?(?:uomo|donna|unisex|ragazzo|ragazza|bambino|bambina)(?=$|[^\p{L}\p{N}])/giu,
+    "$1 ",
+  );
+  if (/[A-Za-zÀ-ÖØ-öø-ÿ]{2,}/.test(noGender)) {
+    cleaned = noGender;
+  }
+
+  const sizeClean = (size || "").replace(/\s+/g, " ").trim();
+  if (sizeClean && !VOLUME_OR_UNIT_RE.test(sizeClean)) {
+    const sizeToken = sizeClean.replace(/^(?:taglia|tg\.?)\s+/i, "").trim();
+    if (sizeToken && sizeToken.length <= 8) {
+      const sizeRe = new RegExp(
+        `(?:[\\s\\-–—|,/(]+)(?:(?:it|eu|uk|us)\\s*)?${escapeRegExp(sizeToken)}(?:\\)|\\s)*$`,
+        "i",
+      );
+      const cand = cleaned.replace(sizeRe, "").trim();
+      if (/[A-Za-zÀ-ÖØ-öø-ÿ]{2,}/.test(cand)) cleaned = cand;
+    }
+  }
+
+  const candMulti = cleaned
+    .replace(/(?:[\s\-–—|,/(]+)(?:(?:it|eu|uk|us)\s*)?(?:XXS|XS|XL|XXL|XXXL|2XL|3XL)(?:\)|\s)*$/i, "")
+    .trim();
+  if (/[A-Za-zÀ-ÖØ-öø-ÿ]{2,}/.test(candMulti)) cleaned = candMulti;
+
+  if (cleaned.trim().split(/\s+/).length >= 3) {
+    const candSingle = cleaned.replace(/(?:[\s\-–—|,/(]+)(S|M|L)(?:\)|\s)*$/, "").trim();
+    if (/[A-Za-zÀ-ÖØ-öø-ÿ]{2,}/.test(candSingle)) cleaned = candSingle;
+  }
+
+  return cleaned
+    .replace(/[!?]+/g, " ")
+    .replace(/\(\s*\)/g, " ")
+    .replace(/^[\s\-–—|·:/,]+/, "")
+    .replace(/[\s\-–—|·:/,]+$/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 /** Formatta un titolo nello schema uniforme del profilo (default: "Marca - Tipo Prodotto"). */
 export function formatListingTitle(
   title: string,
   brand?: string | null,
   titlePattern?: string | null,
   maxLen = 80,
+  opts?: { size?: string | null; gender?: string | null },
 ): string {
   const rawTitle = (title || "").replace(/\s+/g, " ").trim();
-  const cleanBrand = (brand || "").replace(/\s+/g, " ").trim();
+  let cleanBrand = (brand || "").replace(/\s+/g, " ").trim();
+  if (cleanBrand && cleanBrand === cleanBrand.toLowerCase()) {
+    cleanBrand = cleanBrand
+      .split(" ")
+      .map((w) => w.slice(0, 1).toUpperCase() + w.slice(1))
+      .join(" ");
+  }
   const sep = titleSeparator(titlePattern);
 
   const truncate = (txt: string) => {
@@ -129,26 +223,24 @@ export function formatListingTitle(
   if (sep === null) return truncate(rawTitle || cleanBrand);
 
   if (!cleanBrand || UNBRANDED_VALUES.has(cleanBrand.toLowerCase())) {
-    let cleaned = rawTitle.replace(/^[-–—|·:/\s]+/, "").trim();
-    if (cleaned && cleaned[0] === cleaned[0].toLowerCase()) {
-      cleaned = cleaned[0].toUpperCase() + cleaned.slice(1);
-    }
-    return truncate(cleaned);
+    const cleaned =
+      stripTitleClutter(rawTitle, opts?.size) || rawTitle.replace(/^[-–—|·:/\s]+/, "").trim();
+    return truncate(cleanTitleCase(cleaned));
   }
 
   if (!rawTitle) return truncate(cleanBrand);
 
   const brandRe = new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRegExp(cleanBrand)}(?=$|[^\\p{L}\\p{N}])`, "giu");
-  let rest = rawTitle
-    .replace(brandRe, "$1")
-    .replace(/^[\s\-–—|·:/,]+/, "")
-    .replace(/[\s\-–—|·:/,]+$/, "")
-    .replace(/\s{2,}/g, " ")
-    .trim();
+  const restRaw = rawTitle.replace(brandRe, "$1 ");
+  let rest = stripTitleClutter(restRaw, opts?.size);
+  if (!rest) {
+    rest = restRaw
+      .replace(/^[\s\-–—|·:/,]+/, "")
+      .replace(/[\s\-–—|·:/,]+$/, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+  }
 
   if (!rest) return truncate(cleanBrand);
-  if (rest[0] === rest[0].toLowerCase()) {
-    rest = rest[0].toUpperCase() + rest.slice(1);
-  }
-  return truncate(`${cleanBrand}${sep}${rest}`);
+  return truncate(`${cleanBrand}${sep}${cleanTitleCase(rest)}`);
 }

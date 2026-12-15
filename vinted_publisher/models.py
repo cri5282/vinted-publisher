@@ -150,6 +150,21 @@ class StateStore:
         self.save()
         return existing
 
+    def batch_update_listing_data(self, updates: dict[str, dict[str, Any]]) -> int:
+        """Atomically update listing_data for multiple already-tracked folders in a single save."""
+        count = 0
+        now = datetime.now().isoformat()
+        for folder, ld_dict in updates.items():
+            rec = self._data["processed"].get(folder)
+            if not isinstance(rec, dict):
+                continue
+            rec["listing_data"] = ld_dict
+            rec["processed_at"] = now
+            count += 1
+        if count:
+            self.save()
+        return count
+
     def remove(self, folder: str) -> bool:
         if folder in self._data["processed"]:
             del self._data["processed"][folder]

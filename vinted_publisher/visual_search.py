@@ -400,6 +400,8 @@ def build_listing_from_report(
         raw_name or (existing.title if existing else "") or "Prodotto",
         brand,
         title_pattern=tpl_cfg.get("title_pattern"),
+        gender=gender,
+        use_emoji=bool(tpl_cfg.get("use_emoji", False)),
         max_len=80,
     )
     computed_title = composed_title or "Prodotto"

@@ -297,6 +297,26 @@ export interface OptimizePhotosResponse {
   }>;
 }
 
+export interface StandardizeChangeItem {
+  folder: string;
+  status: string;
+  brand: string;
+  old_title: string;
+  new_title: string;
+  title_changed: boolean;
+  description_changed: boolean;
+}
+
+export interface StandardizeItemsResponse {
+  dry_run: boolean;
+  checked: number;
+  updated: number;
+  unchanged: number;
+  tokens_used: number;
+  title_pattern: string;
+  changes: StandardizeChangeItem[];
+}
+
 export interface ServerConfig {
   baseUrl: string;
   token: string;

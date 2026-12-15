@@ -6,6 +6,7 @@ import {
   FolderSync,
   Image as ImageIcon,
   Layers,
+  ListChecks,
   Pause,
   Play,
   QrCode,
@@ -43,6 +44,7 @@ interface ArmadioViewProps {
   events: JobEvent[];
   onRefresh: () => void;
   onOpenUpload: () => void;
+  onOpenStandardize: () => void;
   onSelectItem: (item: InventoryItem) => void;
   onStartScan: (folders?: string[]) => void;
   onStopJob: () => void;
@@ -85,6 +87,7 @@ export function ArmadioView({
   events,
   onRefresh,
   onOpenUpload,
+  onOpenStandardize,
   onSelectItem,
   onStartScan,
   onStopJob,
@@ -173,6 +176,15 @@ export function ArmadioView({
   }, [items, filter, labelFilter, search]);
 
   const newCount = counts["new"] || 0;
+  const standardizableCount = useMemo(
+    () =>
+      items.filter(
+        (it) =>
+          (it.status === "analyzed" || it.status === "approved" || it.status === "draft") &&
+          Boolean(it.listing_data),
+      ).length,
+    [items],
+  );
   const watcher = overview?.watcher;
   const inbox = overview?.inbox;
   const trash = overview?.trash;
@@ -231,6 +243,17 @@ export function ArmadioView({
             <Sparkles size={15} strokeWidth={1.75} />
             Analizza{newCount > 0 ? ` (${newCount})` : ""}
           </button>
+          {standardizableCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              onClick={onOpenStandardize}
+              title="Omologa titoli e descrizioni degli articoli non ancora pubblicati (0 token)"
+            >
+              <ListChecks size={15} strokeWidth={1.75} />
+              Omologa
+            </button>
+          )}
           {(trashCount > 0 || trashOpen) && (
             <button
               type="button"
