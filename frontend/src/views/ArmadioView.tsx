@@ -105,6 +105,7 @@ export function ArmadioView({
   const [search, setSearch] = useState("");
   const [inboxName, setInboxName] = useState("");
   const [selectedInbox, setSelectedInbox] = useState<string[]>([]);
+  const [lastInboxAnchor, setLastInboxAnchor] = useState<string | null>(null);
   const [inboxBusy, setInboxBusy] = useState(false);
   const [inboxLightboxIdx, setInboxLightboxIdx] = useState<number | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
@@ -317,10 +318,35 @@ export function ArmadioView({
       {inbox && inbox.waiting_count > 0 && (() => {
         const availableSet = new Set(inbox.photos.map((p) => p.filename));
         const activeSelected = selectedInbox.filter((fn) => availableSet.has(fn));
-        const togglePick = (fn: string) => {
+        const togglePick = (fn: string, shiftKey = false) => {
+          const clickedIdx = inbox.photos.findIndex((x) => x.filename === fn);
+          const anchorIdx =
+            shiftKey && lastInboxAnchor
+              ? inbox.photos.findIndex((x) => x.filename === lastInboxAnchor)
+              : -1;
+
+          if (shiftKey && anchorIdx !== -1 && clickedIdx !== -1) {
+            const start = Math.min(anchorIdx, clickedIdx);
+            const end = Math.max(anchorIdx, clickedIdx);
+            const rangeFiles = inbox.photos.slice(start, end + 1).map((x) => x.filename);
+            setSelectedInbox((prev) => {
+              const shouldSelect = lastInboxAnchor ? prev.includes(lastInboxAnchor) : true;
+              if (shouldSelect) {
+                const next = new Set(prev);
+                for (const rf of rangeFiles) next.add(rf);
+                return Array.from(next);
+              }
+              const toRemove = new Set(rangeFiles);
+              return prev.filter((x) => !toRemove.has(x));
+            });
+            setLastInboxAnchor(fn);
+            return;
+          }
+
           setSelectedInbox((prev) =>
             prev.includes(fn) ? prev.filter((x) => x !== fn) : [...prev, fn],
           );
+          setLastInboxAnchor(fn);
         };
         return (
           <section className="paper-card p-4 space-y-3">
@@ -341,7 +367,7 @@ export function ArmadioView({
                   )}
                 </div>
                 <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
-                  <strong>Tocca le foto di un prodotto</strong> (anche se il barcode non è l&apos;ultimo) e premi{" "}
+                  <strong>Tocca le foto di un prodotto</strong> (tieni premuto <strong>Shift</strong> per selezionare un intervallo consecutivo) e premi{" "}
                   <strong>Crea articolo</strong> — oppure usa <strong>Rileva codici</strong> per dividere in automatico.
                 </p>
               </div>
@@ -374,6 +400,7 @@ export function ArmadioView({
                     try {
                       await onProcessInbox();
                       setSelectedInbox([]);
+                      setLastInboxAnchor(null);
                     } finally {
                       setInboxBusy(false);
                     }
@@ -385,7 +412,7 @@ export function ArmadioView({
               </div>
             </div>
 
-            <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8">
+            <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8 select-none">
               {inbox.photos.map((p) => {
                 const pickIdx = activeSelected.indexOf(p.filename);
                 const isPicked = pickIdx !== -1;
@@ -394,11 +421,14 @@ export function ArmadioView({
                     key={p.filename}
                     role="button"
                     tabIndex={0}
-                    onClick={() => togglePick(p.filename)}
+                    onMouseDown={(e) => {
+                      if (e.shiftKey) e.preventDefault();
+                    }}
+                    onClick={(e) => togglePick(p.filename, e.shiftKey)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
-                        togglePick(p.filename);
+                        togglePick(p.filename, e.shiftKey);
                       }
                     }}
                     className="relative aspect-[4/5] cursor-pointer overflow-hidden rounded-lg border-2 transition-all"
@@ -411,6 +441,7 @@ export function ArmadioView({
                       src={resolveMediaUrl(config, p.thumb_url)}
                       alt={p.filename}
                       loading="lazy"
+                      draggable={false}
                       className="h-full w-full object-cover"
                     />
                     <span
@@ -445,6 +476,7 @@ export function ArmadioView({
                         try {
                           await onDeleteInboxPhoto(p.filename);
                           setSelectedInbox((prev) => prev.filter((x) => x !== p.filename));
+                          if (lastInboxAnchor === p.filename) setLastInboxAnchor(null);
                         } finally {
                           setInboxBusy(false);
                         }
@@ -471,7 +503,10 @@ export function ArmadioView({
                   type="button"
                   className="btn btn-subtle btn-sm shrink-0"
                   disabled={inboxBusy}
-                  onClick={() => setSelectedInbox([])}
+                  onClick={() => {
+                    setSelectedInbox([]);
+                    setLastInboxAnchor(null);
+                  }}
                 >
                   Deseleziona
                 </button>
@@ -486,6 +521,7 @@ export function ArmadioView({
                     await onFlushInbox(inboxName, activeSelected.length > 0 ? activeSelected : undefined);
                     setInboxName("");
                     setSelectedInbox([]);
+                    setLastInboxAnchor(null);
                   } finally {
                     setInboxBusy(false);
                   }
