@@ -73,6 +73,9 @@ export function saveServerConfig(cfg: ServerConfig): ServerConfig {
   };
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("vp-config-saved", { detail: normalized }));
+    }
   } catch {
     // ignore storage errors
   }
@@ -213,7 +216,7 @@ export const api = {
   patchItem: (
     cfg: ServerConfig,
     folder: string,
-    payload: { status?: string; listing_data?: Partial<ListingData> },
+    payload: { status?: string; listing_data?: Partial<ListingData>; listing_id?: string | null },
   ) =>
     request<InventoryItem>(cfg, `/api/items/${encodeURIComponent(folder)}`, {
       method: "PATCH",

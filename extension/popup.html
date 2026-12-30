@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Guardaroba — Compilatore Vinted</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="pp-header">
+      <div class="pp-brand">
+        <span class="pp-dot" id="conn-dot"></span>
+        <div>
+          <h1 class="pp-title">Guardaroba</h1>
+          <div class="pp-subtitle" id="conn-text">Verifica...</div>
+        </div>
+      </div>
+      <div class="pp-actions">
+        <button type="button" class="pp-icon-btn" id="btn-refresh" title="Aggiorna" aria-label="Aggiorna">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+        <button type="button" class="pp-icon-btn" id="btn-settings" title="Impostazioni" aria-label="Impostazioni">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="pp-settings hidden" id="settings-panel">
+      <form id="settings-form" class="pp-form">
+        <p class="pp-note">Aprendo la PWA Guardaroba URL e token si sincronizzano da soli.</p>
+        <div>
+          <label class="pp-label" for="inp-url">URL server Oracle</label>
+          <input class="pp-input" id="inp-url" type="url" placeholder="https://telegram-bots.tail594c6e.ts.net" required />
+        </div>
+        <div>
+          <label class="pp-label" for="inp-token">Token API (WEB_API_TOKEN)</label>
+          <input class="pp-input" id="inp-token" type="password" placeholder="Incolla il token dal server" />
+        </div>
+        <div class="pp-msg hidden" id="settings-msg"></div>
+        <div class="pp-row">
+          <button type="submit" class="pp-btn pp-btn-primary" id="btn-save-cfg">Testa e salva</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="pp-tabs" id="tabs-bar">
+      <button type="button" class="pp-tab active" data-tab="approved" id="tab-approved">Approvati (0)</button>
+      <button type="button" class="pp-tab" data-tab="analyzed" id="tab-analyzed">Da rivedere (0)</button>
+    </section>
+
+    <main class="pp-body" id="items-body">
+      <div class="pp-empty">Caricamento...</div>
+    </main>
+
+    <footer class="pp-footer">
+      <a href="https://www.vinted.it/items/new" target="_blank" rel="noopener noreferrer" class="pp-link">Apri modulo Vendi</a>
+      <a href="https://cri5282.github.io/vinted-publisher/" target="_blank" rel="noopener noreferrer" class="pp-link">Apri PWA Guardaroba</a>
+    </footer>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

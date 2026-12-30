@@ -39,6 +39,10 @@ jobs:
           VITE_BASE_PATH: ${{ vars.VITE_BASE_PATH || format('/{0}/', github.event.repository.name) }}
         run: npm run build
 
+      - name: Impacchetta estensione browser (.zip)
+        run: |
+          python3 -c "import pathlib, zipfile; root = pathlib.Path('extension'); zf = zipfile.ZipFile('frontend/dist/vinted-extension.zip', 'w', zipfile.ZIP_DEFLATED); [zf.write(p, f'vinted-guardaroba-extension/{p.relative_to(root)}') for p in sorted(root.rglob('*')) if p.is_file()]; zf.close()"
+
       - name: Fallback SPA per GitHub Pages
         working-directory: frontend
         run: |

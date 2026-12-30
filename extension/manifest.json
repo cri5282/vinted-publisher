@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Guardaroba — Compilatore Vinted",
+  "version": "0.1.0",
+  "description": "Compila foto e campi sul modulo Vendi di Vinted dal tuo Armadio, lasciando a te il controllo e il clic su Pubblica.",
+  "permissions": ["storage", "tabs"],
+  "host_permissions": [
+    "https://*.ts.net/*",
+    "https://www.vinted.it/*",
+    "https://vinted.it/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "icons": {
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Guardaroba — Compilatore Vinted",
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.vinted.it/*", "https://vinted.it/*"],
+      "js": ["vinted_form.js", "content_vinted.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://cri5282.github.io/vinted-publisher/*",
+        "http://127.0.0.1:8765/*",
+        "http://localhost:8765/*",
+        "http://localhost:5173/*",
+        "http://127.0.0.1:5173/*"
+      ],
+      "js": ["content_pwa.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["widget.css"],
+      "matches": ["https://www.vinted.it/*", "https://vinted.it/*"]
+    }
+  ]
+}

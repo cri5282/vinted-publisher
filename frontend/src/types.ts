@@ -13,6 +13,7 @@ export interface PhotoItem {
   url: string;
   thumb_url: string;
   lens_url?: string;
+  vinted_url?: string;
 }
 
 export interface ListingData {

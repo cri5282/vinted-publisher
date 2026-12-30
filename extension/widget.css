@@ -1,0 +1,381 @@
+/* Guardaroba — Compilatore Vinted (Shadow DOM styles) */
+:host {
+  all: initial;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #22303a;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+.vp-wrap {
+  width: 320px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+  background: #eef1ec;
+  border: 1px solid #d5dbd3;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(34, 48, 58, 0.14);
+  overflow: hidden;
+  color: #22303a;
+}
+
+.vp-wrap.vp-collapsed {
+  width: auto;
+  border-radius: 999px;
+}
+
+.vp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: #f7f8f5;
+  color: #22303a;
+  border: 1px solid #d5dbd3;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(34, 48, 58, 0.12);
+}
+
+.vp-pill:hover {
+  border-color: #3b5ba9;
+}
+
+.vp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #2e7a55;
+  flex-shrink: 0;
+}
+
+.vp-dot.vp-dot-off {
+  background: #b5402f;
+}
+
+.vp-dot.vp-dot-busy {
+  background: #3b5ba9;
+}
+
+.vp-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #f7f8f5;
+  border-bottom: 1px solid #d5dbd3;
+}
+
+.vp-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.vp-title {
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+  color: #22303a;
+  white-space: nowrap;
+}
+
+.vp-subtitle {
+  font-size: 11px;
+  color: #596670;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vp-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.vp-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #596670;
+  border-radius: 6px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.vp-icon-btn:hover {
+  background: #eef1ec;
+  color: #22303a;
+  border-color: #d5dbd3;
+}
+
+.vp-banner {
+  margin: 10px 12px 0;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid #d5dbd3;
+  background: #f7f8f5;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vp-banner.vp-info {
+  border-color: #3b5ba9;
+  background: #edf1f9;
+  color: #22303a;
+}
+
+.vp-banner.vp-ok {
+  border-color: #2e7a55;
+  background: #eaf4ee;
+  color: #1f593c;
+}
+
+.vp-banner.vp-warn {
+  border-color: #a86416;
+  background: #fbf3e8;
+  color: #7a480f;
+}
+
+.vp-banner.vp-err {
+  border-color: #b5402f;
+  background: #f9ecea;
+  color: #8f3023;
+}
+
+.vp-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 700;
+}
+
+.vp-warn-list {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  color: #7a480f;
+  font-weight: 500;
+  font-size: 11.5px;
+}
+
+.vp-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 10px 12px 8px;
+}
+
+.vp-tab {
+  flex: 1;
+  border: 1px solid #d5dbd3;
+  background: #f7f8f5;
+  color: #596670;
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.vp-tab.vp-active {
+  background: #22303a;
+  border-color: #22303a;
+  color: #eef1ec;
+}
+
+.vp-body {
+  padding: 4px 12px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vp-empty {
+  padding: 18px 12px;
+  text-align: center;
+  color: #596670;
+  background: #f7f8f5;
+  border: 1px dashed #d5dbd3;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.vp-item {
+  background: #f7f8f5;
+  border: 1px solid #d5dbd3;
+  border-radius: 8px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vp-item-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.vp-item-title {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: #22303a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vp-item-price {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 12px;
+  color: #22303a;
+  flex-shrink: 0;
+}
+
+.vp-item-meta {
+  font-size: 11px;
+  color: #596670;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 7px;
+  border: 1px solid #d5dbd3;
+  background: #f7f8f5;
+  color: #22303a;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 6px 10px;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.vp-btn:hover:not(:disabled) {
+  border-color: #22303a;
+}
+
+.vp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.vp-btn-primary {
+  background: #3b5ba9;
+  border-color: #3b5ba9;
+  color: #ffffff;
+}
+
+.vp-btn-primary:hover:not(:disabled) {
+  background: #314d91;
+  border-color: #314d91;
+}
+
+.vp-btn-ok {
+  background: #2e7a55;
+  border-color: #2e7a55;
+  color: #ffffff;
+}
+
+.vp-btn-danger {
+  background: #f9ecea;
+  border-color: #b5402f;
+  color: #b5402f;
+}
+
+.vp-btn-sm {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.vp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: #f7f8f5;
+  border: 1px solid #d5dbd3;
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.vp-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  color: #596670;
+  margin-bottom: 3px;
+}
+
+.vp-input {
+  width: 100%;
+  border: 1px solid #d5dbd3;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  color: #22303a;
+  background: #ffffff;
+  font-family: inherit;
+}
+
+.vp-input:focus {
+  outline: 2px solid #3b5ba9;
+  outline-offset: -1px;
+}
+
+.vp-hint {
+  font-size: 11px;
+  color: #596670;
+  margin: 0;
+}
+
+.vp-footer {
+  padding: 8px 12px;
+  border-top: 1px solid #d5dbd3;
+  background: #f7f8f5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #596670;
+}
+
+.vp-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vp-post-card {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

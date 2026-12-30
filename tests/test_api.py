@@ -1116,6 +1116,49 @@ def test_visual_search_zero_token_lens_and_url_import(tmp_path: Path, monkeypatc
     assert "Lattafa Dynasty" in imp_fb.json()["item"]["listing_data"]["title"]
 
 
+def test_extension_api_patch_listing_id_and_vinted_photo(tmp_path: Path):
+    sync = tmp_path / "sync"
+    state_path = tmp_path / "state.json"
+    folder = sync / "ext-item"
+    folder.mkdir(parents=True)
+    # Use a small PNG/JPEG photo so prepare_vinted_photo returns a valid image cleanly
+    (folder / "01.jpg").write_bytes(_make_jpeg_bytes(size=(300, 400)))
+
+    state = StateStore(state_path)
+    state.mark(
+        "ext-item",
+        Status.APPROVED,
+        ListingData(title="Nike - Felpa Nera", description="Felpa in cotone.", brand="Nike", price=30.0),
+    )
+
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok"}
+
+    item_resp = client.get("/api/items/ext-item", headers=hdr)
+    assert item_resp.status_code == 200
+    photo = item_resp.json()["photos"][0]
+    assert "vinted_url" in photo and "vinted=1" in photo["vinted_url"]
+
+    vinted_photo = client.get(photo["vinted_url"])
+    assert vinted_photo.status_code == 200
+    assert vinted_photo.headers["content-type"].startswith("image/")
+    assert len(vinted_photo.content) > 0
+
+    patch_resp = client.patch(
+        "/api/items/ext-item",
+        headers=hdr,
+        json={"status": "published", "listing_id": "https://www.vinted.it/items/123456"},
+    )
+    assert patch_resp.status_code == 200
+    patched = patch_resp.json()
+    assert patched["status"] == "published"
+    assert patched["listing_id"] == "https://www.vinted.it/items/123456"
+    # Verify persisted to disk
+    assert StateStore(state_path).get_processed("ext-item")["listing_id"] == "https://www.vinted.it/items/123456"
+
+
+
 
 
 

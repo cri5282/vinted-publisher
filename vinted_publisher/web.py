@@ -36,6 +36,7 @@ from .media import (
     draft_screenshot_path,
     ensure_thumbnail,
     optimize_sync_dir_photos,
+    prepare_vinted_photo,
     read_folder_hint,
     resolve_folder_photos,
     resolve_photo_path,
@@ -107,6 +108,7 @@ class ListingPatch(BaseModel):
 class ItemPatchRequest(BaseModel):
     status: str | None = None
     listing_data: ListingPatch | None = None
+    listing_id: str | None = None
 
 
 class ScanJobRequest(BaseModel):
@@ -335,6 +337,7 @@ def create_app(
             q_full = f"?{mq}" if mq else ""
             q_thumb = f"?thumb=1&{mq}" if mq else "?thumb=1"
             q_web = f"?web=1&{mq}" if mq else "?web=1"
+            q_vinted = f"?vinted=1&{mq}" if mq else "?vinted=1"
             photo_items.append(
                 {
                     "index": idx,
@@ -342,6 +345,7 @@ def create_app(
                     "url": f"/api/media/photo/{folder}/{p.name}{q_full}",
                     "thumb_url": f"/api/media/photo/{folder}/{p.name}{q_thumb}",
                     "lens_url": f"/api/media/photo/{folder}/{p.name}{q_web}",
+                    "vinted_url": f"/api/media/photo/{folder}/{p.name}{q_vinted}",
                 }
             )
 
@@ -674,7 +678,12 @@ def create_app(
             if new_status is None and (existing is None or existing.get("status") == Status.PENDING.value):
                 new_status = Status.ANALYZED
 
-        updated = state.update(folder, status=new_status, listing_data=new_ld)
+        updated = state.update(
+            folder,
+            status=new_status,
+            listing_data=new_ld,
+            listing_id=body.listing_id,
+        )
         return _serialize_item(folder, updated, sync)
 
     @app.post("/api/items/{folder}/reset", dependencies=[Depends(require_auth)])
@@ -963,6 +972,7 @@ def create_app(
         filename: str,
         thumb: bool = Query(default=False),
         web: bool = Query(default=False),
+        vinted: bool = Query(default=False),
         mt: str | None = Query(default=None),
     ):
         try:
@@ -984,6 +994,19 @@ def create_app(
             try:
                 wpath = ensure_thumbnail(path, folder, max_size=1280)
                 return FileResponse(wpath, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
+            except Exception:
+                pass
+        if vinted:
+            try:
+                vpath = prepare_vinted_photo(path)
+                ext = vpath.suffix.lower()
+                media_type = {
+                    ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg",
+                    ".png": "image/png",
+                    ".webp": "image/webp",
+                }.get(ext, "image/jpeg")
+                return FileResponse(vpath, media_type=media_type, headers={"Cache-Control": "private, max-age=300"})
             except Exception:
                 pass
         return FileResponse(path, headers={"Cache-Control": "private, max-age=300"})

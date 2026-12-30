@@ -1,8 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  Download,
   ExternalLink,
   Eye,
+  Puzzle,
   Send,
   ShieldAlert,
   Square,
@@ -72,6 +76,19 @@ export function PubblicaView({
   );
   const [armed, setArmed] = useState(false);
   const [lightboxPhoto, setLightboxPhoto] = useState<LightboxPhoto | null>(null);
+  const [extInstalled, setExtInstalled] = useState<boolean>(() =>
+    typeof document !== "undefined" && Boolean(document.documentElement.dataset.vpExtension),
+  );
+  const [installGuideOpen, setInstallGuideOpen] = useState(false);
+
+  useEffect(() => {
+    const check = () => {
+      setExtInstalled(Boolean(document.documentElement.dataset.vpExtension));
+    };
+    check();
+    const timer = window.setTimeout(check, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     setSelected(new Set(approvedItems.map((i) => i.folder)));
@@ -138,15 +155,102 @@ export function PubblicaView({
           Pubblica su Vinted
         </h1>
         <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
-          Invia gli annunci approvati uno alla volta, con pause casuali anti-limite sul server Oracle.
+          Compila il modulo direttamente nel tuo Chrome già loggato (consigliato) oppure usa il server Oracle.
         </p>
       </header>
 
       <div className="grid gap-6 lg:grid-cols-[320px_1fr] lg:items-start">
         {/* Control Panel */}
-        <section className="paper-card p-5 space-y-5 lg:sticky lg:top-6">
-          <fieldset className="space-y-2.5">
-            <legend className="field-label">Modalità</legend>
+        <div className="space-y-4 lg:sticky lg:top-6">
+          {/* PC Browser Extension Card (Recommended) */}
+          <section className="paper-card p-5 space-y-3.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Puzzle size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                <h2 className="font-display text-base font-bold">Compila dal tuo PC</h2>
+              </div>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide"
+                style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+              >
+                Consigliato
+              </span>
+            </div>
+
+            <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+              Compila foto e campi nel tuo Chrome già loggato su Vinted (zero blocchi IP) e lascia a te il clic finale su <strong>Carica</strong>.
+            </p>
+
+            {extInstalled ? (
+              <div
+                className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold"
+                style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+              >
+                <CheckCircle2 size={14} strokeWidth={2} />
+                Estensione Chrome attiva
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <a
+                  href={`${import.meta.env.BASE_URL}vinted-extension.zip`}
+                  download="vinted-guardaroba-extension.zip"
+                  className="btn btn-primary btn-sm w-full"
+                >
+                  <Download size={14} strokeWidth={1.75} />
+                  Scarica estensione Chrome (.zip)
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setInstallGuideOpen((v) => !v)}
+                  className="flex w-full items-center justify-between text-xs font-bold hover:opacity-80"
+                  style={{ color: "var(--muted)" }}
+                >
+                  <span>Come installarla in 3 passi</span>
+                  <ChevronDown
+                    size={14}
+                    strokeWidth={2}
+                    className={installGuideOpen ? "rotate-180 transition-transform" : "transition-transform"}
+                  />
+                </button>
+                {installGuideOpen && (
+                  <ol
+                    className="list-decimal space-y-1 rounded-lg border pl-6 pr-3 py-2.5 text-xs"
+                    style={{
+                      borderColor: "var(--line)",
+                      background: "var(--surface)",
+                      color: "var(--muted)",
+                    }}
+                  >
+                    <li>Estrai lo <code>.zip</code> in una cartella stabile (es. Documenti).</li>
+                    <li>
+                      Apri <code>chrome://extensions</code> e attiva <strong>Modalità sviluppatore</strong>.
+                    </li>
+                    <li>
+                      Clicca <strong>Carica estensione non pacchettizzata</strong> e scegli la cartella estratta.
+                    </li>
+                  </ol>
+                )}
+              </div>
+            )}
+
+            <a
+              href="https://www.vinted.it/items/new"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn btn-ghost btn-sm w-full"
+            >
+              Apri Vendi su Vinted
+              <ExternalLink size={13} strokeWidth={1.75} />
+            </a>
+          </section>
+
+          {/* Existing Oracle Playwright Panel */}
+          <section className="paper-card p-5 space-y-5">
+            <h2 className="font-display text-sm font-bold" style={{ color: "var(--muted)" }}>
+              Pubblicazione dal server Oracle
+            </h2>
+            <fieldset className="space-y-2.5">
+              <legend className="field-label">Modalità</legend>
 
             <label
               className="flex cursor-pointer items-start gap-3 rounded-lg border p-3 transition-colors"
@@ -229,7 +333,8 @@ export function PubblicaView({
               </button>
             )}
           </div>
-        </section>
+          </section>
+        </div>
 
         {/* Queue + Live Progress + Draft Screenshots */}
         <div className="space-y-6">
@@ -440,13 +545,25 @@ export function PubblicaView({
                           );
                         })()}
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-subtle btn-sm shrink-0"
-                        onClick={() => onSelectItem(item)}
-                      >
-                        Modifica
-                      </button>
+                      <div className="flex shrink-0 flex-col gap-1.5 sm:flex-row sm:items-center">
+                        <a
+                          href={`https://www.vinted.it/items/new#vp_folder=${encodeURIComponent(item.folder)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn btn-primary btn-sm"
+                          title="Apre Vinted e compila automaticamente foto e campi con l'estensione Chrome"
+                        >
+                          <Puzzle size={13} strokeWidth={1.75} />
+                          Compila su Vinted
+                        </a>
+                        <button
+                          type="button"
+                          className="btn btn-subtle btn-sm"
+                          onClick={() => onSelectItem(item)}
+                        >
+                          Modifica
+                        </button>
+                      </div>
                     </li>
                   );
                 })}

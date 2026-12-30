@@ -40,8 +40,8 @@ export default defineConfig(({ mode }) => {
         },
         workbox: {
           globPatterns: ["**/*.{js,css,html,svg,png,woff2}"],
-          // Never cache backend API requests or SSE streams
-          navigateFallbackDenylist: [/^\/api\//],
+          // Never cache backend API requests, SSE streams, or downloadable extension zips
+          navigateFallbackDenylist: [/^\/api\//, /\.zip$/i],
         },
       }),
     ],
