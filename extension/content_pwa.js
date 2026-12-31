@@ -3,7 +3,7 @@
   "use strict";
 
   const STORAGE_KEY = "vinted_publisher_server_v1";
-  const EXT_VERSION = "0.1.0";
+  const EXT_VERSION = "0.2.0";
 
   document.documentElement.dataset.vpExtension = EXT_VERSION;
 
@@ -55,4 +55,12 @@
       syncFromLocalStorage();
     }
   });
+
+  if (chrome && chrome.runtime && chrome.runtime.onMessage) {
+    chrome.runtime.onMessage.addListener((msg) => {
+      if (msg && msg.action === "ITEMS_CHANGED") {
+        window.dispatchEvent(new CustomEvent("vp-items-changed", { detail: msg }));
+      }
+    });
+  }
 })();

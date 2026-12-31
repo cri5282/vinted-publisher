@@ -139,9 +139,34 @@ export function App() {
     }
   }, [config]);
 
+  const lastAutoRefreshRef = useRef(0);
+
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastAutoRefreshRef.current <= 3000) return;
+      lastAutoRefreshRef.current = Date.now();
+      refreshAll();
+    };
+    const onItemsChanged = (ev: Event) => {
+      lastAutoRefreshRef.current = Date.now();
+      refreshAll();
+      const detail = (ev as CustomEvent<{ status?: string }>).detail;
+      if (detail?.status === "published") {
+        notify("Articolo aggiornato a Pubblicato.");
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("vp-items-changed", onItemsChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("vp-items-changed", onItemsChanged);
+    };
+  }, [refreshAll, notify]);
 
   // Persistent authenticated SSE connection to Oracle backend
   useEffect(() => {

@@ -100,7 +100,11 @@
   function detectRoute() {
     const p = location.pathname.replace(/\/+$/, "");
     if (p === "/items/new") return "new";
-    if (/^\/items\/\d+(?:[-/]|$)/.test(p) && !/\/edit$/.test(p)) return "post_publish";
+    if (/^\/member\/(register|signup|login|general)\b/i.test(p) || /^\/(login|signup)\b/i.test(p)) {
+      return "auth";
+    }
+    if (/^\/items\/\d+(?:[-/]|$)/.test(p) && !/\/edit$/.test(p)) return "post_publish_item";
+    if (/^\/member\/\d+(?:[-/]|$)/.test(p)) return "post_publish_member";
     return "other";
   }
 
@@ -605,6 +609,21 @@
         );
       }
 
+      // Arm tracking early so even if the user stops autofill and finishes manually,
+      // auto-publish detection stays active on this item.
+      state.lastFilledFolder = item.folder;
+      state.lastFilledTitle = ld.title || item.folder;
+      try {
+        await sendMsg({
+          action: "SET_ACTIVE_FILL",
+          folder: item.folder,
+          title: ld.title || item.folder,
+          startedAt: Date.now(),
+        });
+      } catch {
+        // non-fatal; retried at the end of fillItem
+      }
+
       // 1. Photos
       const ordered = form.orderedPhotos(item.photos || [], ld.photo_order || []).slice(0, form.MAX_PHOTOS);
       const fileInput = document.querySelector(PHOTO_INPUT_SELECTOR);
@@ -798,63 +817,322 @@
     }
   }
 
-  /* --- Post-publish detection (/items/<digits>) --- */
+  /* --- Post-publish detection (/items/<digits>, /member/<digits>, or post-submit redirect) --- */
 
-  async function checkPostPublish() {
+  const SUBMIT_RECENT_TTL_MS = 120 * 1000;
+  const LAST_PUBLISHED_TTL_MS = 45 * 1000;
+
+  async function findNewlyPublishedListingUrl(expectedTitle, allowFirstFallback) {
+    const form = globalThis.VPForm;
+    const deadline = Date.now() + Math.max(250, Math.round(2500 * timingFactor()));
+    const expectedNorm = form.norm(expectedTitle || "");
+    const expectedWords = expectedNorm.split(" ").filter((w) => w.length >= 3);
+
+    while (Date.now() < deadline) {
+      const anchors = Array.from(document.querySelectorAll('a[href*="/items/"]'));
+      const seen = new Set();
+      let firstUrl = null;
+
+      for (const a of anchors) {
+        if (seen.size >= 6) break;
+        const rawHref = a.getAttribute("href") || "";
+        let u;
+        try {
+          u = new URL(rawHref, location.origin);
+        } catch {
+          continue;
+        }
+        const p = u.pathname.replace(/\/+$/, "");
+        if (!/^\/items\/\d+(?:[-/]|$)/.test(p) || /\/edit$/.test(p)) continue;
+        const cleanUrl = `${u.origin}${u.pathname}`;
+        if (seen.has(cleanUrl)) continue;
+        seen.add(cleanUrl);
+        if (!firstUrl) firstUrl = cleanUrl;
+
+        if (expectedWords.length > 0 || expectedNorm) {
+          const img = a.querySelector("img");
+          const card = a.closest("article, [data-testid*='item'], [class*='feed-grid__item'], [class*='ItemBox'], li");
+          const blob = [
+            a.innerText || a.textContent || "",
+            a.getAttribute("title") || "",
+            a.getAttribute("aria-label") || "",
+            img ? img.getAttribute("alt") || "" : "",
+            card ? card.innerText || card.textContent || "" : "",
+          ].join(" ");
+          const blobNorm = form.norm(blob);
+          if (expectedNorm && blobNorm.includes(expectedNorm)) {
+            return { url: cleanUrl, matchedByTitle: true };
+          }
+          if (expectedWords.length > 0) {
+            const hits = expectedWords.filter((w) => blobNorm.includes(w)).length;
+            if (hits / expectedWords.length >= 0.5) {
+              return { url: cleanUrl, matchedByTitle: true };
+            }
+          }
+        }
+      }
+
+      if (firstUrl && allowFirstFallback) {
+        return { url: firstUrl, matchedByTitle: false };
+      }
+      if (seen.size > 0 && !allowFirstFallback && expectedWords.length === 0) {
+        return null;
+      }
+      await sleep(180);
+    }
+    return null;
+  }
+
+  async function attemptMarkPublished(folder, title, listingUrl, dedupeKey) {
+    try {
+      await sendMsg({
+        action: "MARK_PUBLISHED",
+        folder,
+        listing_id: listingUrl || null,
+      });
+      if (dedupeKey) state.markedUrls.add(dedupeKey);
+      state.postCard = {
+        mode: "ok",
+        folder,
+        title: title || folder,
+        listingUrl: listingUrl || "",
+        error: "",
+      };
+    } catch (err) {
+      if (dedupeKey) state.markedUrls.delete(dedupeKey);
+      state.postCard = {
+        mode: "error",
+        folder,
+        title: title || folder,
+        listingUrl: listingUrl || "",
+        error: err && err.message ? err.message : "Errore di connessione al server Oracle.",
+      };
+    }
+    showHost();
+    render();
+  }
+
+  async function checkPostPublish(route) {
+    if (route === "auth" || route === "new") {
+      state.postCard = null;
+      return;
+    }
     const currentUrl = `${location.origin}${location.pathname}`;
     if (state.dismissedPostUrl === currentUrl) {
       hideHost();
       return;
     }
+
+    let active = null;
     try {
       const resp = await sendMsg({ action: "GET_ACTIVE_FILL" });
-      const active = resp.activeFill;
-      if (!active || !active.folder) {
-        state.postCard = null;
-        hideHost();
-        return;
+      active = resp.activeFill || null;
+    } catch {
+      hideHost();
+      return;
+    }
+
+    // If background.js (chrome.tabs.onUpdated) already marked it right before content script ran,
+    // still show the green confirmation card on /items/<digits>.
+    if (!active || !active.folder) {
+      if (route === "post_publish_item") {
+        try {
+          const lpResp = await sendMsg({ action: "GET_LAST_PUBLISHED" });
+          const lp = lpResp.lastPublished;
+          if (
+            lp &&
+            lp.folder &&
+            lp.listingUrl === currentUrl &&
+            Date.now() - Number(lp.publishedAt || 0) <= LAST_PUBLISHED_TTL_MS
+          ) {
+            state.postCard = {
+              mode: "ok",
+              folder: lp.folder,
+              title: lp.title || lp.folder,
+              listingUrl: lp.listingUrl,
+              error: "",
+            };
+            showHost();
+            render();
+            return;
+          }
+        } catch {
+          // ignore
+        }
       }
-      const age = Date.now() - Number(active.startedAt || 0);
-      if (age > ACTIVE_FILL_TTL_MS) {
-        state.postCard = null;
-        hideHost();
-        return;
-      }
-      if (!state.markedUrls.has(currentUrl)) {
-        state.markedUrls.add(currentUrl);
-        await sendMsg({
-          action: "MARK_PUBLISHED",
+      state.postCard = null;
+      hideHost();
+      return;
+    }
+
+    const age = Date.now() - Number(active.startedAt || 0);
+    if (age > ACTIVE_FILL_TTL_MS) {
+      state.postCard = null;
+      hideHost();
+      return;
+    }
+
+    const submitRecent = Boolean(
+      active.submitClickedAt && Date.now() - Number(active.submitClickedAt) <= SUBMIT_RECENT_TTL_MS,
+    );
+
+    if (route === "post_publish_item") {
+      if (state.markedUrls.has(currentUrl)) {
+        state.postCard = {
+          mode: "ok",
           folder: active.folder,
-          listing_id: currentUrl,
-        });
+          title: active.title || active.folder,
+          listingUrl: currentUrl,
+          error: "",
+        };
+        showHost();
+        render();
+        return;
+      }
+      state.markedUrls.add(currentUrl);
+      await attemptMarkPublished(active.folder, active.title, currentUrl, currentUrl);
+      return;
+    }
+
+    if (route === "post_publish_member") {
+      const found = await findNewlyPublishedListingUrl(active.title || "", submitRecent);
+      if (submitRecent || (found && found.matchedByTitle)) {
+        const targetUrl = found ? found.url : "";
+        const dedupeKey = `${active.folder}:${targetUrl || currentUrl}`;
+        if (state.markedUrls.has(dedupeKey)) return;
+        state.markedUrls.add(dedupeKey);
+        await attemptMarkPublished(active.folder, active.title, targetUrl, dedupeKey);
+        return;
       }
       state.postCard = {
+        mode: "confirm",
         folder: active.folder,
         title: active.title || active.folder,
-        listingUrl: currentUrl,
+        listingUrl: found ? found.url : "",
+        error: "",
       };
       showHost();
       render();
-    } catch {
-      // keep silent if Oracle unreachable on view page
-      hideHost();
+      return;
     }
+
+    // route === "other" (e.g. /, /catalog, /bumps/...): only act if user just clicked Carica
+    if (submitRecent) {
+      const dedupeKey = `${active.folder}:submit:${active.submitClickedAt}`;
+      if (state.markedUrls.has(dedupeKey)) return;
+      state.markedUrls.add(dedupeKey);
+      await attemptMarkPublished(active.folder, active.title, "", dedupeKey);
+      return;
+    }
+
+    state.postCard = null;
+    hideHost();
   }
 
   /* --- Render --- */
 
   function render() {
-    if (state.route === "other") {
-      hideHost();
-      return;
-    }
-    showHost();
-
-    if (state.route === "post_publish") {
+    if (state.route !== "new") {
       if (!state.postCard) {
         hideHost();
         return;
       }
+      showHost();
+      const pc = state.postCard;
+      const closePost = () => {
+        state.dismissedPostUrl = `${location.origin}${location.pathname}`;
+        state.postCard = null;
+        hideHost();
+      };
+
+      if (pc.mode === "confirm") {
+        containerEl.innerHTML = `
+          <div class="vp-wrap">
+            <div class="vp-header">
+              <div class="vp-brand">
+                <span class="vp-dot vp-dot-busy"></span>
+                <span class="vp-title">Guardaroba</span>
+              </div>
+              <div class="vp-actions">
+                <button class="vp-icon-btn" id="vp-close-post" title="Chiudi" aria-label="Chiudi">×</button>
+              </div>
+            </div>
+            <div class="vp-post-card">
+              <div class="vp-banner vp-warn" style="margin:0;">
+                <div class="vp-banner-row"><span>Hai appena pubblicato questo articolo?</span></div>
+              </div>
+              <div class="vp-item-title" style="white-space:normal;">${escapeHtml(pc.title)}</div>
+              <div class="vp-row">
+                <button class="vp-btn vp-btn-ok" id="vp-confirm-pub" type="button" style="flex:1;">Sì, segna Pubblicato</button>
+                <button class="vp-btn" id="vp-ignore-pub" type="button">No, ignora</button>
+              </div>
+            </div>
+          </div>
+        `;
+        const btnClose = containerEl.querySelector("#vp-close-post");
+        const btnConfirm = containerEl.querySelector("#vp-confirm-pub");
+        const btnIgnore = containerEl.querySelector("#vp-ignore-pub");
+        if (btnClose) btnClose.addEventListener("click", closePost);
+        if (btnConfirm) {
+          btnConfirm.addEventListener("click", async () => {
+            btnConfirm.disabled = true;
+            btnConfirm.textContent = "Salvataggio...";
+            await attemptMarkPublished(pc.folder, pc.title, pc.listingUrl || "", "");
+          });
+        }
+        if (btnIgnore) {
+          btnIgnore.addEventListener("click", async () => {
+            try {
+              await sendMsg({ action: "CLEAR_ACTIVE_FILL" });
+            } catch {
+              // ignore
+            }
+            closePost();
+          });
+        }
+        return;
+      }
+
+      if (pc.mode === "error") {
+        containerEl.innerHTML = `
+          <div class="vp-wrap">
+            <div class="vp-header">
+              <div class="vp-brand">
+                <span class="vp-dot vp-dot-off"></span>
+                <span class="vp-title">Guardaroba</span>
+              </div>
+              <div class="vp-actions">
+                <button class="vp-icon-btn" id="vp-close-post" title="Chiudi" aria-label="Chiudi">×</button>
+              </div>
+            </div>
+            <div class="vp-post-card">
+              <div class="vp-banner vp-err" style="margin:0;">
+                <div class="vp-banner-row"><span>Aggiornamento stato non riuscito</span></div>
+                <span style="font-size:11.5px;font-weight:500;">${escapeHtml(pc.error || "Errore imprevisto")}</span>
+              </div>
+              <div class="vp-item-title" style="white-space:normal;">${escapeHtml(pc.title)}</div>
+              <div class="vp-row">
+                <button class="vp-btn vp-btn-primary" id="vp-retry-pub" type="button" style="flex:1;">Riprova</button>
+                <button class="vp-btn" id="vp-dismiss-post" type="button">Chiudi</button>
+              </div>
+            </div>
+          </div>
+        `;
+        const btnClose = containerEl.querySelector("#vp-close-post");
+        const btnDismiss = containerEl.querySelector("#vp-dismiss-post");
+        const btnRetry = containerEl.querySelector("#vp-retry-pub");
+        if (btnClose) btnClose.addEventListener("click", closePost);
+        if (btnDismiss) btnDismiss.addEventListener("click", closePost);
+        if (btnRetry) {
+          btnRetry.addEventListener("click", async () => {
+            btnRetry.disabled = true;
+            btnRetry.textContent = "Riprovo...";
+            await attemptMarkPublished(pc.folder, pc.title, pc.listingUrl || "", "");
+          });
+        }
+        return;
+      }
+
       containerEl.innerHTML = `
         <div class="vp-wrap">
           <div class="vp-header">
@@ -870,7 +1148,7 @@
             <div class="vp-banner vp-ok" style="margin:0;">
               <div class="vp-banner-row"><span>Pubblicato e salvato nell'Armadio!</span></div>
             </div>
-            <div class="vp-item-title" style="white-space:normal;">${escapeHtml(state.postCard.title)}</div>
+            <div class="vp-item-title" style="white-space:normal;">${escapeHtml(pc.title)}</div>
             <div class="vp-row">
               <a class="vp-btn vp-btn-primary" href="https://www.vinted.it/items/new" style="flex:1;">Prossimo articolo →</a>
               <button class="vp-btn" id="vp-dismiss-post" type="button">Chiudi</button>
@@ -878,17 +1156,13 @@
           </div>
         </div>
       `;
-      const closePost = () => {
-        state.dismissedPostUrl = `${location.origin}${location.pathname}`;
-        state.postCard = null;
-        hideHost();
-      };
       const btnClose = containerEl.querySelector("#vp-close-post");
       const btnDismiss = containerEl.querySelector("#vp-dismiss-post");
       if (btnClose) btnClose.addEventListener("click", closePost);
       if (btnDismiss) btnDismiss.addEventListener("click", closePost);
       return;
     }
+    showHost();
 
     const approved = state.items.filter((i) => i.status === "approved");
     const analyzed = state.items.filter((i) => i.status === "analyzed");
@@ -1098,6 +1372,75 @@
     });
   }
 
+  /* --- Passive submit observer (NEVER clicks Carica/submit) --- */
+
+  function isVintedPublishTrigger(target) {
+    if (!target || typeof target.closest !== "function") return false;
+    if (hostEl && hostEl.contains(target)) return false;
+    if (target.closest && target.closest(`#${HOST_ID}`)) return false;
+    const btn = target.closest('button, [role="button"], input[type="submit"]');
+    if (!btn) return false;
+    const text = String(btn.innerText || btn.textContent || btn.value || "").trim();
+    if (/bozza|draft/i.test(text)) return false;
+    if (btn.matches && btn.matches('[data-testid="upload-form-save-button"]')) return true;
+    const btnType = String(btn.getAttribute("type") || btn.type || "").toLowerCase();
+    if (btnType === "submit") return true;
+    return /^(carica|aggiungi|pubblica)$/i.test(text);
+  }
+
+  function recordSubmitClicked() {
+    if (detectRoute() !== "new") return;
+    const ts = Date.now();
+    if (state.lastFilledFolder) {
+      sendMsg({
+        action: "SET_SUBMIT_CLICKED",
+        folder: state.lastFilledFolder,
+        title: state.lastFilledTitle || state.lastFilledFolder,
+        submitClickedAt: ts,
+      }).catch(() => {});
+      return;
+    }
+    sendMsg({ action: "GET_ACTIVE_FILL" })
+      .then((resp) => {
+        const active = resp && resp.activeFill;
+        if (active && active.folder) {
+          sendMsg({
+            action: "SET_SUBMIT_CLICKED",
+            folder: active.folder,
+            title: active.title || active.folder,
+            submitClickedAt: ts,
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  }
+
+  function installSubmitObserver() {
+    if (globalThis.__VP_SUBMIT_OBSERVER_INSTALLED) return;
+    globalThis.__VP_SUBMIT_OBSERVER_INSTALLED = true;
+
+    document.addEventListener(
+      "click",
+      (ev) => {
+        if (detectRoute() !== "new") return;
+        if (isVintedPublishTrigger(ev.target)) {
+          recordSubmitClicked();
+        }
+      },
+      true,
+    );
+
+    document.addEventListener(
+      "submit",
+      (ev) => {
+        if (detectRoute() !== "new") return;
+        if (hostEl && hostEl.contains(ev.target)) return;
+        recordSubmitClicked();
+      },
+      true,
+    );
+  }
+
   /* --- Route monitoring (SPA-friendly) --- */
 
   async function onRouteChange() {
@@ -1125,12 +1468,13 @@
       return;
     }
 
-    if (route === "post_publish") {
-      await checkPostPublish();
+    if (route === "auth") {
+      state.postCard = null;
+      hideHost();
       return;
     }
 
-    hideHost();
+    await checkPostPublish(route);
   }
 
   globalThis.__VP_VINTED_RECHECK = onRouteChange;
@@ -1147,6 +1491,7 @@
     return false;
   });
 
+  installSubmitObserver();
   window.addEventListener("popstate", () => onRouteChange());
   window.addEventListener("hashchange", () => onRouteChange());
   setInterval(() => onRouteChange(), 600);

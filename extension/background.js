@@ -3,7 +3,18 @@
 
 const CONFIG_KEY = "vp_config";
 const ACTIVE_FILL_KEY = "vp_active_fill";
+const LAST_PUBLISHED_KEY = "vp_last_published";
 const VINTED_NEW_URL = "https://www.vinted.it/items/new";
+const ACTIVE_FILL_TTL_MS = 30 * 60 * 1000;
+const PWA_URL_PATTERNS = [
+  "https://cri5282.github.io/vinted-publisher/*",
+  "http://127.0.0.1:8765/*",
+  "http://localhost:8765/*",
+  "http://localhost:5173/*",
+  "http://127.0.0.1:5173/*",
+];
+
+const markingFolders = new Set();
 
 function normalizeBaseUrl(raw) {
   return String(raw || "")
@@ -41,6 +52,76 @@ async function setActiveFill(entry) {
 
 async function clearActiveFill() {
   await chrome.storage.local.remove(ACTIVE_FILL_KEY);
+}
+
+async function getLastPublished() {
+  const data = await chrome.storage.local.get(LAST_PUBLISHED_KEY);
+  return data[LAST_PUBLISHED_KEY] || null;
+}
+
+async function setLastPublished(entry) {
+  await chrome.storage.local.set({ [LAST_PUBLISHED_KEY]: entry });
+  return entry;
+}
+
+async function notifyPwaTabs(payload) {
+  if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
+  try {
+    const tabs = await chrome.tabs.query({ url: PWA_URL_PATTERNS });
+    for (const tab of tabs || []) {
+      if (tab && tab.id != null) {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { action: "ITEMS_CHANGED", ...payload });
+        } catch {
+          // Tab might not have content_pwa listener yet
+        }
+      }
+    }
+  } catch {
+    // ignore tab query errors
+  }
+}
+
+async function markFolderPublished(folder, listingId) {
+  const cleanFolder = String(folder || "");
+  if (!cleanFolder) throw new Error("Cartella articolo mancante.");
+  if (markingFolders.has(cleanFolder)) {
+    const last = await getLastPublished();
+    return last && last.folder === cleanFolder ? last : null;
+  }
+  markingFolders.add(cleanFolder);
+  try {
+    const cfg = await getConfig();
+    const payload = { status: "published" };
+    if (listingId) payload.listing_id = String(listingId);
+    const resp = await apiFetch(cfg, `/api/items/${encodeURIComponent(cleanFolder)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    const item = await resp.json();
+    const active = await getActiveFill();
+    const resolvedTitle =
+      (active && active.folder === cleanFolder && active.title) ||
+      (item && item.listing_data && item.listing_data.title) ||
+      cleanFolder;
+    await setLastPublished({
+      folder: cleanFolder,
+      title: resolvedTitle,
+      listingUrl: listingId ? String(listingId) : "",
+      publishedAt: Date.now(),
+    });
+    if (active && active.folder === cleanFolder) {
+      await clearActiveFill();
+    }
+    await notifyPwaTabs({
+      folder: cleanFolder,
+      status: "published",
+      listing_id: listingId ? String(listingId) : null,
+    });
+    return item;
+  } finally {
+    markingFolders.delete(cleanFolder);
+  }
 }
 
 function arrayBufferToBase64(buffer) {
@@ -172,20 +253,7 @@ async function handleMessage(msg, sender) {
     }
 
     case "MARK_PUBLISHED": {
-      const cfg = await getConfig();
-      const folder = String(msg.folder || "");
-      if (!folder) throw new Error("Cartella articolo mancante.");
-      const payload = { status: "published" };
-      if (msg.listing_id) payload.listing_id = String(msg.listing_id);
-      const resp = await apiFetch(cfg, `/api/items/${encodeURIComponent(folder)}`, {
-        method: "PATCH",
-        body: JSON.stringify(payload),
-      });
-      const item = await resp.json();
-      const active = await getActiveFill();
-      if (active && active.folder === folder) {
-        await clearActiveFill();
-      }
+      const item = await markFolderPublished(msg.folder, msg.listing_id);
       return { ok: true, item };
     }
 
@@ -194,7 +262,26 @@ async function handleMessage(msg, sender) {
         folder: String(msg.folder || ""),
         title: String(msg.title || msg.folder || ""),
         startedAt: Number(msg.startedAt || Date.now()),
+        submitClickedAt: null,
         tabId: sender && sender.tab ? sender.tab.id : null,
+      };
+      await setActiveFill(entry);
+      return { ok: true, activeFill: entry };
+    }
+
+    case "SET_SUBMIT_CLICKED": {
+      const existing = await getActiveFill();
+      const folder = (existing && existing.folder) || String(msg.folder || "");
+      if (!folder) {
+        return { ok: true, activeFill: existing };
+      }
+      const entry = {
+        ...(existing || {}),
+        folder,
+        title: (existing && existing.title) || String(msg.title || folder),
+        startedAt: (existing && existing.startedAt) || Date.now(),
+        submitClickedAt: Number(msg.submitClickedAt || Date.now()),
+        tabId: sender && sender.tab ? sender.tab.id : existing && existing.tabId != null ? existing.tabId : null,
       };
       await setActiveFill(entry);
       return { ok: true, activeFill: entry };
@@ -202,6 +289,10 @@ async function handleMessage(msg, sender) {
 
     case "GET_ACTIVE_FILL": {
       return { ok: true, activeFill: await getActiveFill() };
+    }
+
+    case "GET_LAST_PUBLISHED": {
+      return { ok: true, lastPublished: await getLastPublished() };
     }
 
     case "CLEAR_ACTIVE_FILL": {
@@ -230,6 +321,33 @@ async function handleMessage(msg, sender) {
     default:
       return { ok: false, error: `Azione non supportata: ${String(action)}` };
   }
+}
+
+if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (!changeInfo || !changeInfo.url) return;
+    let u;
+    try {
+      u = new URL(changeInfo.url);
+    } catch {
+      return;
+    }
+    if (u.hostname !== "www.vinted.it" && u.hostname !== "vinted.it") return;
+    const p = u.pathname.replace(/\/+$/, "");
+    if (!/^\/items\/\d+(?:[-/]|$)/.test(p) || /\/edit$/.test(p)) return;
+
+    (async () => {
+      try {
+        const active = await getActiveFill();
+        if (!active || !active.folder) return;
+        if (active.tabId != null && active.tabId !== tabId) return;
+        if (Date.now() - Number(active.startedAt || 0) >= ACTIVE_FILL_TTL_MS) return;
+        await markFolderPublished(active.folder, `${u.origin}${u.pathname}`);
+      } catch {
+        // Keep vp_active_fill intact so content_vinted.js can show a visible retry UI
+      }
+    })();
+  });
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
