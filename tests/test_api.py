@@ -1158,9 +1158,36 @@ def test_extension_api_patch_listing_id_and_vinted_photo(tmp_path: Path):
     assert StateStore(state_path).get_processed("ext-item")["listing_id"] == "https://www.vinted.it/items/123456"
 
 
+def test_put_style_endpoint_saves_browser_scraped_examples(tmp_path: Path):
+    sync = tmp_path / "sync"
+    state_path = tmp_path / "state.json"
+    app = create_app(sync_dir=sync, state_path=state_path, api_token="tok-style", start_watcher=False)
+    client = TestClient(app)
+    hdr = {"Authorization": "Bearer tok-style"}
 
+    # Auth required
+    assert client.put("/api/style", json={"listings": [{"title": "Test"}]}).status_code == 401
 
+    listings = [
+        {"title": "  ", "description": "   ", "price": "10 €"},  # skipped (both title & description empty)
+        {"title": "  Nike - Felpa Nera  ", "description": "  Ottimo stato.  ", "price": "25,00 €", "brand": " Nike "},
+    ]
+    for i in range(60):
+        listings.append({"title": f"Articolo {i}", "description": f"Descrizione {i}", "price": "12,00 €"})
 
+    put_resp = client.put("/api/style", headers=hdr, json={"listings": listings})
+    assert put_resp.status_code == 200
+    body = put_resp.json()
+    assert body["saved"] == 50
+    assert len(body["listings"]) == 50
+    assert body["listings"][0]["title"] == "Nike - Felpa Nera"
+    assert body["listings"][0]["description"] == "Ottimo stato."
+    assert body["listings"][0]["brand"] == "Nike"
 
-
-
+    # Round-trip via GET /api/style
+    get_resp = client.get("/api/style", headers=hdr)
+    assert get_resp.status_code == 200
+    fetched = get_resp.json()
+    assert len(fetched["listings"]) == 50
+    assert fetched["listings"][0]["title"] == "Nike - Felpa Nera"
+    assert fetched["fetched_at"] is not None

@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Guardaroba — Compilatore Vinted",
-  "version": "0.2.0",
-  "description": "Compila foto e campi sul modulo Vendi di Vinted dal tuo Armadio, lasciando a te il controllo e il clic su Pubblica.",
+  "version": "0.3.0",
+  "description": "Compila nuovi annunci, ripubblica il guardaroba e sincronizza lo stile su Vinted dal tuo browser, lasciando a te i clic finali.",
   "permissions": ["storage", "tabs"],
   "host_permissions": [
     "https://*.ts.net/*",
+    "https://*.vinted.net/*",
     "https://www.vinted.it/*",
     "https://vinted.it/*",
     "http://127.0.0.1/*",

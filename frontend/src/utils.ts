@@ -10,6 +10,46 @@ export const VINTED_CONDITIONS = [
 
 export const VINTED_GENDERS = ["Donna", "Uomo", "Unisex", "Bambino/a"];
 
+export const MIN_EXTENSION_VERSION = "0.3.0";
+export const VINTED_PROFILE_STORAGE_KEY = "vinted_publisher_profile_url_v1";
+
+export function getInstalledExtensionVersion(): string {
+  if (typeof document === "undefined") return "";
+  return (document.documentElement.dataset.vpExtension || "").trim();
+}
+
+export function isExtensionUpToDate(installed: string, minVersion = MIN_EXTENSION_VERSION): boolean {
+  if (!installed) return false;
+  const a = installed.split(".").map((n) => parseInt(n, 10) || 0);
+  const b = minVersion.split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x > y) return true;
+    if (x < y) return false;
+  }
+  return true;
+}
+
+export function loadVintedProfileUrl(): string {
+  try {
+    return (localStorage.getItem(VINTED_PROFILE_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveVintedProfileUrl(url: string): void {
+  const clean = (url || "").trim().replace(/#.*$/, "");
+  try {
+    if (clean) localStorage.setItem(VINTED_PROFILE_STORAGE_KEY, clean);
+    else localStorage.removeItem(VINTED_PROFILE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function formatEuro(price: number | null | undefined): string {
   if (price === null || price === undefined || Number.isNaN(price)) return "—";
   return new Intl.NumberFormat("it-IT", {

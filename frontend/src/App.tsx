@@ -21,15 +21,12 @@ import { ItemEditorDrawer } from "./components/ItemEditorDrawer";
 import { StandardizeDialog } from "./components/StandardizeDialog";
 import { UploadDialog } from "./components/UploadDialog";
 import type {
-  DryRunItem,
   InventoryItem,
   JobEvent,
   JobRecord,
   NavSection,
   OverviewResponse,
-  RemoteLoginStatus,
   ServerConfig,
-  SessionInfo,
   StyleResponse,
   TemplatesConfig,
   ThemeMode,
@@ -68,13 +65,9 @@ export function App() {
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [styleData, setStyleData] = useState<StyleResponse | null>(null);
   const [templates, setTemplates] = useState<TemplatesConfig | null>(null);
-  const [session, setSession] = useState<SessionInfo | null>(null);
-  const [remoteLogin, setRemoteLogin] = useState<RemoteLoginStatus | null>(null);
 
   const [job, setJob] = useState<JobRecord | null>(null);
   const [events, setEvents] = useState<JobEvent[]>([]);
-  const [lastDryRun, setLastDryRun] = useState<DryRunItem[]>([]);
-  const [lastDryRunAt, setLastDryRunAt] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [connError, setConnError] = useState<{ message: string; isAuth: boolean } | null>(null);
@@ -125,8 +118,6 @@ export function App() {
       setItems(itRes.items);
       setStyleData(stRes);
       setTemplates(tplRes.templates);
-      setSession(ov.last_session);
-      setRemoteLogin(ov.remote_login);
       setConnError(null);
     } catch (e) {
       if (e instanceof ApiError) {
@@ -158,6 +149,8 @@ export function App() {
       const detail = (ev as CustomEvent<{ status?: string }>).detail;
       if (detail?.status === "published") {
         notify("Articolo aggiornato a Pubblicato.");
+      } else if (detail?.status === "style_updated") {
+        notify("Stile Vinted sincronizzato su Oracle.");
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -181,8 +174,6 @@ export function App() {
           onSnapshot: (snap) => {
             setJob(snap.job);
             setEvents(snap.events || []);
-            setLastDryRun(snap.last_dry_run || []);
-            setLastDryRunAt(snap.last_dry_run_at || null);
           },
           onEvent: (ev) => {
             if (ev.type === "job_started") {
@@ -197,20 +188,10 @@ export function App() {
               if (finished.status === "failed" && finished.error) {
                 notify(finished.error, "err");
               } else if (finished.status === "completed") {
-                if (finished.kind === "republish" && finished.params?.dry_run && finished.summary?.results) {
-                  setLastDryRun(finished.summary.results as DryRunItem[]);
-                  setLastDryRunAt(finished.finished_at);
-                }
-                if (finished.kind === "session-check" && finished.summary) {
-                  setSession(finished.summary as unknown as SessionInfo);
-                }
                 notify("Operazione completata.");
               }
               refreshAll();
               return;
-            }
-            if (ev.type === "session_result") {
-              setSession(ev.payload as unknown as SessionInfo);
             }
             setEvents((prev) => [...prev, ev]);
           },
@@ -362,43 +343,13 @@ export function App() {
     }
   }
 
-  async function handleStartPublish(folders: string[], draft: boolean) {
+  async function handleMarkPublished(folder: string) {
     try {
-      await api.startPublish(config, folders, draft);
-      notify(draft ? "Generazione bozze avviata." : "Pubblicazione su Vinted avviata.");
+      await api.patchItem(config, folder, { status: "published" });
+      notify("Articolo segnato come Pubblicato.");
+      await refreshAll();
     } catch (e) {
-      notify(e instanceof ApiError ? e.message : "Impossibile avviare la pubblicazione.", "err");
-    }
-  }
-
-  async function handleStartRepublish(opts: {
-    dry_run: boolean;
-    limit?: number | null;
-    only?: string[] | null;
-  }) {
-    try {
-      await api.startRepublish(config, opts);
-      notify(opts.dry_run ? "Controllo guardaroba avviato." : "Ripubblicazione avviata.");
-    } catch (e) {
-      notify(e instanceof ApiError ? e.message : "Impossibile avviare la ripubblicazione.", "err");
-    }
-  }
-
-  async function handleStartFetchStyle() {
-    try {
-      await api.startFetchStyle(config);
-      notify("Aggiornamento stile da Vinted avviato.");
-    } catch (e) {
-      notify(e instanceof ApiError ? e.message : "Impossibile aggiornare lo stile.", "err");
-    }
-  }
-
-  async function handleCheckSession() {
-    try {
-      await api.checkSession(config);
-      notify("Verifica sessione Vinted in corso...");
-    } catch (e) {
-      notify(e instanceof ApiError ? e.message : "Impossibile verificare la sessione.", "err");
+      notify(e instanceof ApiError ? e.message : "Impossibile aggiornare lo stato.", "err");
     }
   }
 
@@ -592,35 +543,18 @@ export function App() {
           {section === "pubblica" && (
             <PubblicaView
               config={config}
-              overview={overview}
               items={items}
-              job={job}
-              events={events}
-              onStartPublish={handleStartPublish}
-              onStopJob={handleStopJob}
               onSelectItem={(it) => setEditingItem(it)}
+              onMarkPublished={handleMarkPublished}
             />
           )}
 
-          {section === "ripubblica" && (
-            <RipubblicaView
-              job={job}
-              events={events}
-              lastDryRun={lastDryRun}
-              lastDryRunAt={lastDryRunAt}
-              onStartRepublish={handleStartRepublish}
-              onStopJob={handleStopJob}
-            />
-          )}
+          {section === "ripubblica" && <RipubblicaView />}
 
           {section === "stile" && (
             <StileView
               styleData={styleData}
               templates={templates}
-              job={job}
-              events={events}
-              onStartFetchStyle={handleStartFetchStyle}
-              onStopJob={handleStopJob}
               onSaveTemplates={handleSaveTemplates}
               onResetTemplates={handleResetTemplates}
               onOpenStandardize={() => setStandardizeOpen(true)}
@@ -631,18 +565,11 @@ export function App() {
             <ServerView
               config={config}
               overview={overview}
-              session={session}
-              remoteLogin={remoteLogin}
               job={job}
               theme={theme}
               onThemeChange={setTheme}
               onOpenConnection={() => setConnOpen(true)}
-              onCheckSession={handleCheckSession}
               onToggleWatcher={handleToggleWatcher}
-              onSessionUpdated={(s, rl) => {
-                setSession(s);
-                setRemoteLogin(rl);
-              }}
               onNotify={notify}
             />
           )}

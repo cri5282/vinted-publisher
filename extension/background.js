@@ -4,6 +4,8 @@
 const CONFIG_KEY = "vp_config";
 const ACTIVE_FILL_KEY = "vp_active_fill";
 const LAST_PUBLISHED_KEY = "vp_last_published";
+const REPUBLISH_KEY = "vp_republish_queue";
+const PROFILE_URL_KEY = "vp_profile_url";
 const VINTED_NEW_URL = "https://www.vinted.it/items/new";
 const ACTIVE_FILL_TTL_MS = 30 * 60 * 1000;
 const PWA_URL_PATTERNS = [
@@ -54,6 +56,45 @@ async function clearActiveFill() {
   await chrome.storage.local.remove(ACTIVE_FILL_KEY);
 }
 
+async function getRepublishState() {
+  const data = await chrome.storage.local.get(REPUBLISH_KEY);
+  return data[REPUBLISH_KEY] || null;
+}
+
+async function setRepublishState(entry) {
+  await chrome.storage.local.set({ [REPUBLISH_KEY]: entry });
+  return entry;
+}
+
+async function clearRepublishState() {
+  await chrome.storage.local.remove(REPUBLISH_KEY);
+}
+
+async function getProfileUrl() {
+  const data = await chrome.storage.local.get(PROFILE_URL_KEY);
+  return String(data[PROFILE_URL_KEY] || "");
+}
+
+async function setProfileUrl(rawUrl) {
+  const clean = String(rawUrl || "").trim();
+  if (!/^https:\/\/(www\.)?vinted\.it\/member\/\d+/i.test(clean)) {
+    throw new Error("URL profilo Vinted non valido.");
+  }
+  await chrome.storage.local.set({ [PROFILE_URL_KEY]: clean });
+  return clean;
+}
+
+function isAllowedVintedImageUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || ""));
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname.toLowerCase();
+    return h === "vinted.net" || h.endsWith(".vinted.net") || h === "vinted.it" || h.endsWith(".vinted.it");
+  } catch {
+    return false;
+  }
+}
+
 async function getLastPublished() {
   const data = await chrome.storage.local.get(LAST_PUBLISHED_KEY);
   return data[LAST_PUBLISHED_KEY] || null;
@@ -64,14 +105,14 @@ async function setLastPublished(entry) {
   return entry;
 }
 
-async function notifyPwaTabs(payload) {
+async function notifyPwaTabs(payload, actionName = "ITEMS_CHANGED") {
   if (!chrome.tabs || typeof chrome.tabs.query !== "function") return;
   try {
     const tabs = await chrome.tabs.query({ url: PWA_URL_PATTERNS });
     for (const tab of tabs || []) {
       if (tab && tab.id != null) {
         try {
-          await chrome.tabs.sendMessage(tab.id, { action: "ITEMS_CHANGED", ...payload });
+          await chrome.tabs.sendMessage(tab.id, { action: actionName, ...payload });
         } catch {
           // Tab might not have content_pwa listener yet
         }
@@ -258,6 +299,10 @@ async function handleMessage(msg, sender) {
     }
 
     case "SET_ACTIVE_FILL": {
+      const rep = await getRepublishState();
+      if (rep && rep.stage === "filling") {
+        await clearRepublishState();
+      }
       const entry = {
         folder: String(msg.folder || ""),
         title: String(msg.title || msg.folder || ""),
@@ -297,6 +342,145 @@ async function handleMessage(msg, sender) {
 
     case "CLEAR_ACTIVE_FILL": {
       await clearActiveFill();
+      return { ok: true };
+    }
+
+    case "SAVE_STYLE": {
+      const cfg = await getConfig();
+      const listings = Array.isArray(msg.listings) ? msg.listings : [];
+      const resp = await apiFetch(cfg, "/api/style", {
+        method: "PUT",
+        body: JSON.stringify({ listings }),
+      });
+      const data = await resp.json();
+      await notifyPwaTabs({ status: "style_updated", count: data.saved || listings.length });
+      return { ok: true, ...data };
+    }
+
+    case "FETCH_EXTERNAL_IMAGE_BASE64": {
+      const imgUrl = String(msg.url || "");
+      if (!isAllowedVintedImageUrl(imgUrl)) {
+        throw new Error("URL immagine non consentito (ammessi solo domini vinted.net / vinted.it).");
+      }
+      let resp;
+      try {
+        resp = await fetch(imgUrl);
+      } catch {
+        throw new Error("Download foto da Vinted non riuscito.");
+      }
+      if (!resp.ok) {
+        throw new Error(`Errore download foto HTTP ${resp.status}`);
+      }
+      const contentType = resp.headers.get("content-type") || "image/jpeg";
+      const buf = await resp.arrayBuffer();
+      return {
+        ok: true,
+        base64: arrayBufferToBase64(buf),
+        contentType: contentType.split(";")[0].trim() || "image/jpeg",
+      };
+    }
+
+    case "GET_PROFILE_URL": {
+      return { ok: true, url: await getProfileUrl() };
+    }
+
+    case "SET_PROFILE_URL": {
+      const url = await setProfileUrl(msg.url);
+      await notifyPwaTabs({ url }, "PROFILE_URL_CHANGED");
+      return { ok: true, url };
+    }
+
+    case "GET_REPUBLISH_STATE": {
+      return { ok: true, republish: await getRepublishState() };
+    }
+
+    case "START_REPUBLISH_QUEUE": {
+      await clearActiveFill();
+      const items = Array.isArray(msg.items) ? msg.items : [];
+      const entry = {
+        items,
+        currentIndex: 0,
+        stage: items.length > 0 ? "scraping" : "done",
+        activeDraft: null,
+        completed: [],
+        startedAt: Date.now(),
+      };
+      await setRepublishState(entry);
+      return { ok: true, republish: entry };
+    }
+
+    case "START_REPUBLISH_DRAFT": {
+      const draft = msg.draft && typeof msg.draft === "object" ? msg.draft : null;
+      if (!draft) throw new Error("Dati annuncio mancanti.");
+      await clearActiveFill();
+      const prev = msg.preserveQueue ? await getRepublishState() : null;
+      const entry = {
+        items: prev && Array.isArray(prev.items) ? prev.items : [],
+        currentIndex: prev && typeof prev.currentIndex === "number" ? prev.currentIndex : 0,
+        completed: prev && Array.isArray(prev.completed) ? prev.completed : [],
+        stage: "filling",
+        activeDraft: {
+          ...draft,
+          startedAt: Date.now(),
+          submitClickedAt: null,
+          newListingUrl: "",
+        },
+        startedAt: (prev && prev.startedAt) || Date.now(),
+      };
+      await setRepublishState(entry);
+      return { ok: true, republish: entry };
+    }
+
+    case "SET_REPUBLISH_SUBMIT_CLICKED": {
+      const rep = await getRepublishState();
+      if (rep && rep.activeDraft) {
+        rep.activeDraft.submitClickedAt = Number(msg.submitClickedAt || Date.now());
+        await setRepublishState(rep);
+      }
+      return { ok: true, republish: rep };
+    }
+
+    case "MARK_REPUBLISH_RECREATED": {
+      const rep = await getRepublishState();
+      if (rep && rep.activeDraft) {
+        rep.stage = "awaiting_delete";
+        rep.activeDraft.newListingUrl = String(msg.newListingUrl || "");
+        await setRepublishState(rep);
+      }
+      return { ok: true, republish: rep };
+    }
+
+    case "COMPLETE_REPUBLISH_ITEM": {
+      const rep = await getRepublishState();
+      if (!rep) return { ok: true, republish: null, nextItem: null };
+      const doneDraft = rep.activeDraft;
+      const completed = Array.isArray(rep.completed) ? [...rep.completed] : [];
+      if (doneDraft) {
+        completed.push({
+          oldId: String(doneDraft.sourceItemId || ""),
+          title: String(doneDraft.title || ""),
+          newUrl: String(doneDraft.newListingUrl || ""),
+          deletedAt: msg.deleted ? Date.now() : null,
+        });
+      }
+      const items = Array.isArray(rep.items) ? rep.items : [];
+      const nextIndex = items.length > 0 ? Number(rep.currentIndex || 0) + 1 : 0;
+      const hasNext = items.length > 0 && nextIndex < items.length;
+      const nextItem = hasNext ? items[nextIndex] : null;
+      const updated = {
+        ...rep,
+        items,
+        completed,
+        currentIndex: hasNext ? nextIndex : items.length,
+        activeDraft: null,
+        stage: hasNext ? "scraping" : "done",
+      };
+      await setRepublishState(updated);
+      return { ok: true, republish: updated, nextItem };
+    }
+
+    case "CLEAR_REPUBLISH_STATE": {
+      await clearRepublishState();
       return { ok: true };
     }
 

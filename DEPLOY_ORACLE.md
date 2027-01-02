@@ -2,12 +2,15 @@
 
 Questa guida descrive come tenere il backend di `vinted-publisher` sempre attivo sul tuo server **Oracle Cloud** (Ubuntu ARM/x86) e usare la PWA da smartphone o desktop hostata su **GitHub Pages** (`https://cri5282.github.io/...`) in totale sicurezza tramite **Tailscale**.
 
+> **Aggiornamento architetturale (consigliato):** Vinted blocca strutturalmente gli IP datacenter di Oracle Cloud. Oggi **Oracle gestisce solo Armadio, Syncthing, barcode, foto e Gemini AI** (zero richieste verso Vinted), mentre **Pubblica, Ripubblica e Stile AI girano direttamente nel browser del tuo PC** tramite l'estensione Chrome/Edge in `extension/` (scaricabile dalla PWA).
+> Di conseguenza **non serve più fare login su Vinted da Oracle**, né installare/tenere attivi `xvfb`, `x11vnc`, `novnc` o Playwright sul server (puoi spegnere `xvfb@ubuntu.service` per risparmiare RAM; restano solo `vinted-web@ubuntu.service` e `tailscale funnel`).
+
 ---
 
 ## 1. Preparazione del server Oracle
 
-### Dipendenze di sistema
-Installa `xvfb` (display virtuale necessario per Playwright in modalità `--headed` su Vinted) e, opzionalmente, `x11vnc` + `novnc` + `websockify` per poter fare il login Vinted direttamente dal browser quando scade la sessione:
+### Dipendenze di sistema (opzionali per uso locale)
+Installa `xvfb` e `x11vnc`/`novnc` **solo** se prevedi di usare Playwright in locale su una macchina residenziale (non necessario su Oracle Cloud):
 
 ```bash
 sudo apt-get update

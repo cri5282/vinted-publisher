@@ -135,6 +135,19 @@ class TemplatesPayload(BaseModel):
     product_types: list[dict[str, str]] = Field(default_factory=list)
 
 
+class StyleExamplePayload(BaseModel):
+    title: str = ""
+    description: str = ""
+    price: str = ""
+    brand: str = ""
+    size: str = ""
+    category: str = ""
+
+
+class StyleSavePayload(BaseModel):
+    listings: list[StyleExamplePayload] = Field(default_factory=list)
+
+
 class WatcherToggleRequest(BaseModel):
     enabled: bool
 
@@ -1054,6 +1067,36 @@ def create_app(
     def get_style():
         meta = get_state().get_style_meta()
         return {
+            "listings": meta["listings"],
+            "fetched_at": meta["fetched_at"],
+            "sample_size": get_style_limit(),
+        }
+
+    @app.put("/api/style", dependencies=[Depends(require_auth)])
+    def save_style(body: StyleSavePayload):
+        cleaned: list[dict[str, str]] = []
+        for entry in body.listings:
+            title = (entry.title or "").strip()
+            description = (entry.description or "").strip()
+            if not title and not description:
+                continue
+            cleaned.append(
+                {
+                    "title": title,
+                    "description": description,
+                    "price": (entry.price or "").strip(),
+                    "brand": (entry.brand or "").strip(),
+                    "size": (entry.size or "").strip(),
+                    "category": (entry.category or "").strip(),
+                }
+            )
+            if len(cleaned) >= 50:
+                break
+        state = get_state()
+        state.set_style_cache(cleaned)
+        meta = state.get_style_meta()
+        return {
+            "saved": len(cleaned),
             "listings": meta["listings"],
             "fetched_at": meta["fetched_at"],
             "sample_size": get_style_limit(),

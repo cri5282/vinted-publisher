@@ -379,3 +379,56 @@
   flex-direction: column;
   gap: 8px;
 }
+
+/* v0.3.0: Republish queue & style sync styles */
+.vp-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  background: #f7f8f5;
+  border: 1px solid #d5dbd3;
+  border-radius: 8px;
+  padding: 8px 9px;
+  cursor: pointer;
+}
+
+.vp-check-row.vp-checked {
+  border-color: #3b5ba9;
+  background: #edf1f9;
+}
+
+.vp-check-row.vp-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.vp-check-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: #3b5ba9;
+  flex-shrink: 0;
+}
+
+.vp-check-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.vp-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #596670;
+}
+
+.vp-link-btn {
+  border: none;
+  background: transparent;
+  color: #3b5ba9;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+}

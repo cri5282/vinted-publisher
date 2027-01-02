@@ -20,8 +20,10 @@ def test_extension_manifest_and_referenced_files():
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
+    assert manifest["version"] == "0.3.0"
     assert "storage" in manifest["permissions"]
     assert "tabs" in manifest["permissions"]
+    assert "https://*.vinted.net/*" in manifest["host_permissions"]
 
     refs: list[str] = []
     refs.extend(manifest.get("icons", {}).values())
@@ -552,3 +554,380 @@ def test_extension_member_wardrobe_redirect_and_error_retry():
             ctx_b.close()
         finally:
             browser.close()
+
+
+def test_extension_republish_single_and_wardrobe_style_sync():
+    vinted_form_js = (EXT_DIR / "vinted_form.js").read_text(encoding="utf-8")
+    content_vinted_js = (EXT_DIR / "content_vinted.js").read_text(encoding="utf-8")
+    widget_css = (EXT_DIR / "widget.css").read_text(encoding="utf-8")
+    sample_b64 = _make_sample_jpeg_b64()
+
+    other_item_html = """<!doctype html><html><body>
+      <main>
+        <h1>Giacca di un altro utente</h1>
+        <button type="button">Acquista</button>
+      </main>
+    </body></html>"""
+
+    own_item_html = """<!doctype html><html><head>
+      <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "name": "Tommy Jeans - Maglione Blu",
+        "description": "Ottimo maglione in cotone.",
+        "offers": { "@type": "Offer", "price": "32.00", "priceCurrency": "EUR" }
+      }
+      </script>
+    </head><body>
+      <main>
+        <h1>Tommy Jeans - Maglione Blu</h1>
+        <a href="/items/555/edit">Modifica</a>
+        <a href="/catalog/701-maglioni?referrer=item-crumbs">Maglioni e pullover</a>
+        <a href="/brand/3-tommy-jeans">Tommy Jeans</a>
+        <div data-testid="item-attributes-size">Taglia\nM</div>
+        <div data-testid="item-attributes-status">Condizioni\nOttime</div>
+        <div data-testid="item-attributes-color">Colore\nBlu</div>
+        <img data-testid="item-photo-1" src="https://images1.vinted.net/t/photo1.jpg" alt="Foto 1">
+      </main>
+    </body></html>"""
+
+    new_html = _build_unmounting_vinted_html(
+        suggestions={"701": "Uomo > Abbigliamento > Maglioni e pullover"},
+        search_db={},
+        include_fashion_fields=True,
+    )
+
+    member_html = """<!doctype html><html><body>
+      <header><a href="/settings/profile">Modifica profilo</a></header>
+      <main>
+        <h1>Il mio guardaroba</h1>
+        <div class="feed-grid__item">
+          <a href="/items/101-polo">Polo Bianca</a>
+          <span>18,00 €</span>
+        </div>
+        <div class="feed-grid__item">
+          <a href="/items/102-giacca">Giacca Blu</a>
+          <span>45,00 €</span>
+        </div>
+        <div class="feed-grid__item">
+          <span>Venduto</span>
+          <a href="/items/103-venduto">Vecchia maglia</a>
+          <span>12,00 €</span>
+        </div>
+      </main>
+    </body></html>"""
+
+    item_101_html = """<!doctype html><html><head>
+      <script type="application/ld+json">
+      {
+        "@type": "Product",
+        "name": "Conte Of Florence - Polo Bianca",
+        "description": "Polo estiva in cotone.",
+        "offers": { "price": "18.00" }
+      }
+      </script>
+    </head><body>
+      <a href="/brand/10-conte">Conte Of Florence</a>
+      <div data-testid="item-attributes-size">Taglia\nL</div>
+    </body></html>"""
+
+    item_102_html = """<!doctype html><html><head>
+      <script type="application/ld+json">
+      {
+        "@type": "Product",
+        "name": "Carhartt - Giacca Blu",
+        "description": "Giacca pesante ottime condizioni.",
+        "offers": { "price": "45.00" }
+      }
+      </script>
+    </head><body>
+      <a href="/brand/20-carhartt">Carhartt</a>
+      <div data-testid="item-attributes-size">Taglia\nM</div>
+    </body></html>"""
+
+    def build_mock(initial_republish=None):
+        return f"""
+(() => {{
+  window.__VP_FAST_TIMINGS = true;
+  window.__vpMessages = [];
+  window.__vpRepublish = {json.dumps(initial_republish, ensure_ascii=False)};
+  const SAMPLE_B64 = {json.dumps(sample_b64)};
+  const WIDGET_CSS = {json.dumps(widget_css)};
+
+  window.chrome = {{
+    runtime: {{
+      lastError: null,
+      getURL: (p) => (p === 'widget.css' ? 'data:text/css;base64,' + btoa(unescape(encodeURIComponent(WIDGET_CSS))) : p),
+      onMessage: {{ addListener: () => {{}} }},
+      sendMessage: (msg, cb) => {{
+        window.__vpMessages.push(msg);
+        if (typeof window.__vpRecordMsg === 'function') {{
+          try {{ window.__vpRecordMsg(msg); }} catch {{}}
+        }}
+        setTimeout(() => {{
+          const a = msg && msg.action;
+          if (a === 'GET_CONFIG') cb({{ ok: true, config: {{ baseUrl: 'https://oracle.example.ts.net', token: 'tok' }} }});
+          else if (a === 'FETCH_ITEMS') cb({{ ok: true, items: [] }});
+          else if (a === 'GET_ACTIVE_FILL') cb({{ ok: true, activeFill: null }});
+          else if (a === 'GET_LAST_PUBLISHED') cb({{ ok: true, lastPublished: null }});
+          else if (a === 'GET_REPUBLISH_STATE') cb({{ ok: true, republish: window.__vpRepublish }});
+          else if (a === 'START_REPUBLISH_QUEUE') {{
+            window.__vpRepublish = {{
+              items: msg.items || [],
+              currentIndex: 0,
+              stage: (msg.items || []).length ? 'scraping' : 'done',
+              activeDraft: null,
+              completed: [],
+              startedAt: Date.now(),
+            }};
+            cb({{ ok: true, republish: window.__vpRepublish }});
+          }}
+          else if (a === 'START_REPUBLISH_DRAFT') {{
+            const prev = msg.preserveQueue ? window.__vpRepublish : null;
+            window.__vpRepublish = {{
+              items: prev && Array.isArray(prev.items) ? prev.items : [],
+              currentIndex: prev && typeof prev.currentIndex === 'number' ? prev.currentIndex : 0,
+              completed: prev && Array.isArray(prev.completed) ? prev.completed : [],
+              stage: 'filling',
+              activeDraft: {{ ...(msg.draft || {{}}), startedAt: Date.now(), submitClickedAt: null }},
+              startedAt: Date.now(),
+            }};
+            cb({{ ok: true, republish: window.__vpRepublish }});
+          }}
+          else if (a === 'SET_REPUBLISH_SUBMIT_CLICKED') {{
+            if (window.__vpRepublish && window.__vpRepublish.activeDraft) {{
+              window.__vpRepublish.activeDraft.submitClickedAt = msg.submitClickedAt || Date.now();
+            }}
+            cb({{ ok: true, republish: window.__vpRepublish }});
+          }}
+          else if (a === 'MARK_REPUBLISH_RECREATED') {{
+            if (window.__vpRepublish && window.__vpRepublish.activeDraft) {{
+              window.__vpRepublish.stage = 'awaiting_delete';
+              window.__vpRepublish.activeDraft.newListingUrl = msg.newListingUrl || '';
+            }}
+            cb({{ ok: true, republish: window.__vpRepublish }});
+          }}
+          else if (a === 'COMPLETE_REPUBLISH_ITEM') {{
+            window.__vpRepublish = null;
+            cb({{ ok: true, nextItem: null, republish: null }});
+          }}
+          else if (a === 'CLEAR_REPUBLISH_STATE') {{
+            window.__vpRepublish = null;
+            cb({{ ok: true }});
+          }}
+          else if (a === 'FETCH_EXTERNAL_IMAGE_BASE64') {{
+            cb({{ ok: true, base64: SAMPLE_B64, contentType: 'image/jpeg' }});
+          }}
+          else if (a === 'SET_PROFILE_URL') cb({{ ok: true, url: msg.url }});
+          else if (a === 'SAVE_STYLE') {{
+            const count = Array.isArray(msg.listings) ? msg.listings.length : 0;
+            cb({{ ok: true, saved: count }});
+          }}
+          else cb({{ ok: true }});
+        }}, 5);
+      }},
+    }},
+  }};
+}})();
+"""
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            # --- Subcase A: single-item republish (owner-only + exact IDs + human-in-the-loop) ---
+            ctx_a = browser.new_context()
+            page_a = ctx_a.new_page()
+            msgs_a: list[dict] = []
+            page_a.expose_function("__vpRecordMsg", lambda m: msgs_a.append(m))
+
+            def route_a(route):
+                url = route.request.url
+                if url.startswith("https://www.vinted.it/items/111-other"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=other_item_html)
+                elif url.startswith("https://www.vinted.it/items/555-tommy"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=own_item_html)
+                elif url.startswith("https://www.vinted.it/items/new"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=new_html)
+                elif url.startswith("https://www.vinted.it/items/999-test"):
+                    route.fulfill(
+                        status=200,
+                        content_type="text/html; charset=utf-8",
+                        body="<!doctype html><html><body><h1>Nuovo annuncio</h1></body></html>",
+                    )
+                else:
+                    route.abort()
+
+            page_a.route("https://www.vinted.it/**", route_a)
+            page_a.route("https://images1.vinted.net/**", lambda r: r.abort())
+
+            # 1. Non-owner item page must keep extension hidden
+            page_a.goto("https://www.vinted.it/items/111-other", wait_until="domcontentloaded")
+            page_a.add_script_tag(content=build_mock())
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+            page_a.wait_for_timeout(250)
+            non_owner_state = page_a.evaluate(
+                """() => {
+                    const h = document.getElementById('vp-vinted-host');
+                    if (!h) return { visible: false, hasBtn: false };
+                    return {
+                        visible: h.style.display !== 'none',
+                        hasBtn: Boolean(h.shadowRoot && h.shadowRoot.querySelector('#vp-repub-this')),
+                    };
+                }"""
+            )
+            assert not non_owner_state["visible"] and not non_owner_state["hasBtn"]
+
+            # 2. Own item page shows "Ripubblica questo annuncio" and scrapes exact IDs
+            page_a.goto("https://www.vinted.it/items/555-tommy", wait_until="domcontentloaded")
+            page_a.add_script_tag(content=build_mock())
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+            page_a.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('#vp-repub-this')",
+                timeout=5000,
+            )
+
+            with page_a.expect_navigation(url="https://www.vinted.it/items/new#vp_republish=1", timeout=5000):
+                page_a.evaluate(
+                    "() => document.getElementById('vp-vinted-host').shadowRoot.querySelector('#vp-repub-this').click()"
+                )
+
+            start_msgs = [m for m in msgs_a if m and m.get("action") == "START_REPUBLISH_DRAFT"]
+            assert len(start_msgs) == 1
+            draft = start_msgs[0]["draft"]
+            assert draft["sourceItemId"] == "555"
+            assert draft["catalogId"] == "701"
+            assert draft["brandId"] == "3"
+            assert draft["price"] == 32.0
+            import time
+
+            saved_rep = {
+                "items": [],
+                "currentIndex": 0,
+                "completed": [],
+                "stage": "filling",
+                "activeDraft": {**draft, "startedAt": int(time.time() * 1000), "submitClickedAt": None},
+                "startedAt": int(time.time() * 1000),
+            }
+
+            # 3. Re-inject on /items/new#vp_republish=1 -> fills form without auto-clicking Carica
+            page_a.add_script_tag(content=build_mock(initial_republish=saved_rep))
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+            page_a.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('.vp-banner.vp-ok')?.textContent?.includes('Ripubblicazione pronta')",
+                timeout=10000,
+            )
+
+            snap = page_a.evaluate(
+                """() => {
+                    const inp = document.querySelector('[data-testid="add-photos-input"]');
+                    return {
+                        url: location.href,
+                        fileCount: inp && inp.files ? inp.files.length : 0,
+                        title: document.querySelector('#title').value,
+                        category: document.querySelector('#category').value,
+                        brand: document.querySelector('#brand').value,
+                        size: document.querySelector('#size').value,
+                        condition: document.querySelector('#condition').value,
+                        color: document.querySelector('#color').value,
+                        price: document.querySelector('[data-testid="price-input--input"]').value,
+                        rep: window.__vpRepublish,
+                    };
+                }"""
+            )
+            assert snap["url"].startswith("https://www.vinted.it/items/new")
+            assert snap["fileCount"] == 1
+            assert snap["title"] == "Tommy Jeans - Maglione Blu"
+            assert snap["category"] == "Maglioni e pullover"
+            assert snap["brand"] == "Tommy Jeans"
+            assert snap["size"] == "M"
+            assert snap["condition"] == "Ottime"
+            assert snap["color"] == "Blu"
+            assert snap["price"] == "32,00"
+            ext_img_msgs = [m for m in msgs_a if m and m.get("action") == "FETCH_EXTERNAL_IMAGE_BASE64"]
+            assert any(m.get("url") == "https://images1.vinted.net/t/photo1.jpg" for m in ext_img_msgs)
+            saved_rep = snap["rep"]
+
+            # 4. User clicks Carica manually -> lands on /items/999-test -> shows link to delete old listing
+            with page_a.expect_navigation(url="https://www.vinted.it/items/999-test", timeout=5000):
+                page_a.click('[data-testid="upload-form-save-button"]')
+
+            sub_msgs = [m for m in msgs_a if m and m.get("action") == "SET_REPUBLISH_SUBMIT_CLICKED"]
+            assert len(sub_msgs) >= 1
+            saved_rep["activeDraft"]["submitClickedAt"] = sub_msgs[0]["submitClickedAt"]
+
+            page_a.add_script_tag(content=build_mock(initial_republish=saved_rep))
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+            page_a.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('#vp-open-old')",
+                timeout=5000,
+            )
+            old_link = page_a.evaluate(
+                """() => {
+                    const a = document.getElementById('vp-vinted-host').shadowRoot.querySelector('#vp-open-old');
+                    return { text: a.textContent.trim(), href: a.getAttribute('href') };
+                }"""
+            )
+            assert "Apri vecchio annuncio per eliminarlo" in old_link["text"]
+            assert old_link["href"].endswith("/items/555-tommy#vp_delete_old=1")
+            recreated_msgs = [m for m in msgs_a if m and m.get("action") == "MARK_REPUBLISH_RECREATED"]
+            assert len(recreated_msgs) == 1
+            ctx_a.close()
+
+            # --- Subcase B: own wardrobe /member/123456#vp_action=style ---
+            ctx_b = browser.new_context()
+            page_b = ctx_b.new_page()
+            msgs_b: list[dict] = []
+            page_b.expose_function("__vpRecordMsg", lambda m: msgs_b.append(m))
+
+            def route_b(route):
+                url = route.request.url
+                if url.startswith("https://www.vinted.it/member/123456"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=member_html)
+                elif url.startswith("https://www.vinted.it/items/101-polo"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=item_101_html)
+                elif url.startswith("https://www.vinted.it/items/102-giacca"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=item_102_html)
+                else:
+                    route.abort()
+
+            page_b.route("https://www.vinted.it/**", route_b)
+            page_b.goto("https://www.vinted.it/member/123456#vp_action=style", wait_until="domcontentloaded")
+            page_b.add_script_tag(content=build_mock())
+            page_b.add_script_tag(content=vinted_form_js)
+            page_b.add_script_tag(content=content_vinted_js)
+
+            page_b.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('#vp-sync-style')",
+                timeout=5000,
+            )
+            profile_msgs = [m for m in msgs_b if m and m.get("action") == "SET_PROFILE_URL"]
+            assert any(m.get("url") == "https://www.vinted.it/member/123456" for m in profile_msgs)
+
+            page_b.evaluate(
+                "() => document.getElementById('vp-vinted-host').shadowRoot.querySelector('#vp-sync-style').click()"
+            )
+            page_b.wait_for_function(
+                "() => window.__vpMessages.some(m => m && m.action === 'SAVE_STYLE')",
+                timeout=10000,
+            )
+            save_msgs = [m for m in msgs_b if m and m.get("action") == "SAVE_STYLE"]
+            assert len(save_msgs) == 1
+            sent_listings = save_msgs[0]["listings"]
+            assert len(sent_listings) == 2
+            titles = [x["title"] for x in sent_listings]
+            assert "Conte Of Florence - Polo Bianca" in titles
+            assert "Carhartt - Giacca Blu" in titles
+            assert all("Vecchia maglia" not in t for t in titles)
+            page_b.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.textContent?.includes('Salvati 2 esempi di stile su Oracle!')",
+                timeout=5000,
+            )
+            ctx_b.close()
+        finally:
+            browser.close()
+

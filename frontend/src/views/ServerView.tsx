@@ -1,66 +1,62 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   CheckCircle2,
-  ExternalLink,
+  ChevronDown,
+  Download,
   FolderSync,
   ImageDown,
   Loader2,
-  LogIn,
-  Monitor,
   Moon,
-  RefreshCw,
+  Puzzle,
   Server,
-  ShieldAlert,
   Sun,
   SunMoon,
-  XCircle,
 } from "lucide-react";
 import { api, ApiError } from "../api";
-import type {
-  JobRecord,
-  OverviewResponse,
-  RemoteLoginStatus,
-  ServerConfig,
-  SessionInfo,
-  ThemeMode,
-} from "../types";
-import { formatRelativeDate } from "../utils";
+import type { JobRecord, OverviewResponse, ServerConfig, ThemeMode } from "../types";
+import {
+  formatRelativeDate,
+  getInstalledExtensionVersion,
+  isExtensionUpToDate,
+  MIN_EXTENSION_VERSION,
+} from "../utils";
 
 interface ServerViewProps {
   config: ServerConfig;
   overview: OverviewResponse | null;
-  session: SessionInfo | null;
-  remoteLogin: RemoteLoginStatus | null;
   job: JobRecord | null;
   theme: ThemeMode;
   onThemeChange: (t: ThemeMode) => void;
   onOpenConnection: () => void;
-  onCheckSession: () => void;
   onToggleWatcher: (enabled: boolean) => Promise<void>;
-  onSessionUpdated: (s: SessionInfo | null, rl: RemoteLoginStatus) => void;
   onNotify: (msg: string, tone?: "ok" | "err") => void;
 }
 
 export function ServerView({
   config,
   overview,
-  session,
-  remoteLogin,
   job,
   theme,
   onThemeChange,
   onOpenConnection,
-  onCheckSession,
   onToggleWatcher,
-  onSessionUpdated,
   onNotify,
 }: ServerViewProps) {
-  const [loginBusy, setLoginBusy] = useState(false);
   const [watcherBusy, setWatcherBusy] = useState(false);
   const [optBusy, setOptBusy] = useState(false);
+  const [extVersion, setExtVersion] = useState<string>(() => getInstalledExtensionVersion());
+  const [guideOpen, setGuideOpen] = useState(false);
 
-  const checkingSession = job?.status === "running" && job.kind === "session-check";
   const anyRunning = job?.status === "running";
+  const extUpToDate = isExtensionUpToDate(extVersion);
+
+  useEffect(() => {
+    const sync = () => setExtVersion(getInstalledExtensionVersion());
+    sync();
+    const timer = window.setTimeout(sync, 600);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   async function handleOptimizePhotos() {
     setOptBusy(true);
@@ -85,182 +81,107 @@ export function ServerView({
     }
   }
 
-  async function handleStartRemoteLogin() {
-    setLoginBusy(true);
-    try {
-      const res = await api.startRemoteLogin(config);
-      onSessionUpdated(session, res.remote_login);
-      onNotify("Browser di login avviato sul server Oracle.");
-    } catch (e) {
-      onNotify(e instanceof ApiError ? e.message : "Impossibile avviare il login remoto.", "err");
-    } finally {
-      setLoginBusy(false);
-    }
-  }
-
-  async function handleCompleteRemoteLogin() {
-    setLoginBusy(true);
-    try {
-      const res = await api.completeRemoteLogin(config);
-      onSessionUpdated(res.session, res.remote_login);
-      onNotify(
-        res.session.logged_in
-          ? "Sessione Vinted verificata e salvata."
-          : "Login non ancora rilevato. Riprova se necessario.",
-        res.session.logged_in ? "ok" : "err",
-      );
-    } catch (e) {
-      onNotify(e instanceof ApiError ? e.message : "Errore verifica login.", "err");
-    } finally {
-      setLoginBusy(false);
-    }
-  }
-
-  async function handleStopRemoteLogin() {
-    setLoginBusy(true);
-    try {
-      const res = await api.stopRemoteLogin(config);
-      onSessionUpdated(session, res.remote_login);
-      onNotify("Sessione browser di login chiusa.");
-    } catch (e) {
-      onNotify(e instanceof ApiError ? e.message : "Errore chiusura login.", "err");
-    } finally {
-      setLoginBusy(false);
-    }
-  }
-
   return (
     <div className="space-y-6">
       <header>
         <h1 className="font-display text-3xl font-extrabold leading-tight sm:text-4xl">
-          Sessione &amp; Server Oracle
+          Estensione &amp; Server Oracle
         </h1>
         <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
-          Controlla la sessione Vinted, avvia il login remoto su Xvfb/noVNC e gestisci il collegamento Tailscale.
+          Oracle gestisce Armadio, Syncthing, barcode e AI 24/7. Tutte le operazioni su Vinted girano nel tuo browser Chrome / Edge dal PC.
         </p>
       </header>
 
       <div className="grid gap-5 lg:grid-cols-2">
-        {/* Vinted Session Card */}
+        {/* Browser Extension Card */}
         <section className="paper-card p-5 space-y-4">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <span className="field-label mb-1">Sessione Vinted</span>
+              <span className="field-label mb-1">Estensione Chrome / Edge (PC)</span>
               <div className="flex items-center gap-2">
-                {session?.logged_in ? (
+                {extUpToDate ? (
                   <>
                     <CheckCircle2 size={20} strokeWidth={1.75} style={{ color: "var(--ok)" }} />
-                    <span className="font-display text-xl font-extrabold">Sessione attiva</span>
+                    <span className="font-display text-xl font-extrabold">
+                      Attiva (v{extVersion})
+                    </span>
                   </>
-                ) : session ? (
+                ) : extVersion ? (
                   <>
-                    <XCircle size={20} strokeWidth={1.75} style={{ color: "var(--err)" }} />
-                    <span className="font-display text-xl font-extrabold">Login richiesto</span>
+                    <AlertCircle size={20} strokeWidth={1.75} style={{ color: "var(--warn)" }} />
+                    <span className="font-display text-xl font-extrabold">
+                      Aggiorna alla v{MIN_EXTENSION_VERSION}
+                    </span>
                   </>
                 ) : (
-                  <span className="font-display text-xl font-extrabold">Non ancora verificata</span>
+                  <>
+                    <Puzzle size={20} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                    <span className="font-display text-xl font-extrabold">Non rilevata</span>
+                  </>
                 )}
               </div>
               <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
-                {session
-                  ? `Ultimo controllo: ${formatRelativeDate(session.checked_at)}${session.member_id ? ` · Member ID ${session.member_id}` : ""}`
-                  : "Profilo persistente in ~/.vinted-publisher/browser-data/"}
+                {extUpToDate
+                  ? "Collegata alla PWA: pronta per Pubblica, Ripubblica e sincronizzazione Stile AI dal tuo browser."
+                  : extVersion
+                    ? `Rilevata v${extVersion}. Scarica la v${MIN_EXTENSION_VERSION} per sbloccare Ripubblica e Stile AI in locale.`
+                    : "Nessun login Vinted su Oracle: installa l'estensione sul tuo PC per operare dal tuo IP domestico."}
               </p>
             </div>
-
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={anyRunning || remoteLogin?.active}
-              onClick={onCheckSession}
-            >
-              <RefreshCw
-                size={14}
-                strokeWidth={1.75}
-                className={checkingSession ? "animate-spin" : ""}
-              />
-              Verifica
-            </button>
           </div>
 
-          {session?.error && (
-            <p className="rounded-lg p-3 text-xs font-bold" style={{ background: "var(--err-soft)", color: "var(--err)" }}>
-              {session.error}
-            </p>
-          )}
-
-          {/* Remote Login Oracle (noVNC / Xvfb) */}
           <div
             className="rounded-lg border p-4 space-y-3"
             style={{ borderColor: "var(--line)", background: "var(--surface)" }}
           >
-            <div className="flex items-center gap-2 text-sm font-bold">
-              <Monitor size={16} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
-              Login remoto dal server Oracle
-            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+              L&apos;estensione compila foto e campi su <code>vinted.it</code>, ripubblica annunci singoli o in coda dal tuo guardaroba e salva gli esempi di stile su Oracle. Il clic finale su <strong>Carica</strong> o <strong>Elimina</strong> resta sempre a te.
+            </p>
 
-            {!remoteLogin?.active ? (
-              <>
-                <p className="text-xs" style={{ color: "var(--muted)" }}>
-                  Apre Chromium sul display virtuale Xvfb di Oracle e avvia on-demand <code>x11vnc</code> + <code>noVNC</code> in locale (protetto dietro Tailscale) per accedere a Vinted senza SSH.
-                </p>
-                {remoteLogin && remoteLogin.tools_missing.length > 0 && (
-                  <div
-                    className="flex items-start gap-2 rounded-md p-2.5 text-xs"
-                    style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-                  >
-                    <ShieldAlert size={15} strokeWidth={1.75} className="mt-0.5 shrink-0" />
-                    <span>
-                      Sul server mancano: <strong>{remoteLogin.tools_missing.join(", ")}</strong>. Vedi <code>DEPLOY_ORACLE.md</code>.
-                    </span>
-                  </div>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={loginBusy || anyRunning}
-                  onClick={handleStartRemoteLogin}
-                >
-                  {loginBusy ? <Loader2 size={14} className="animate-spin" /> : <LogIn size={14} strokeWidth={1.75} />}
-                  Avvia browser di login
-                </button>
-              </>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs font-bold" style={{ color: "var(--ok)" }}>
-                  Browser di login aperto su {remoteLogin.display || "display locale"}.
-                </p>
-                {remoteLogin.novnc_url && (
-                  <a
-                    href={remoteLogin.novnc_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-ghost btn-sm"
-                  >
-                    Apri schermata noVNC
-                    <ExternalLink size={14} strokeWidth={1.75} />
-                  </a>
-                )}
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={loginBusy}
-                    onClick={handleCompleteRemoteLogin}
-                  >
-                    {loginBusy && <Loader2 size={14} className="animate-spin" />}
-                    Ho completato il login
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-subtle btn-sm"
-                    disabled={loginBusy}
-                    onClick={handleStopRemoteLogin}
-                  >
-                    Chiudi
-                  </button>
-                </div>
-              </div>
+            <a
+              href={`${import.meta.env.BASE_URL}vinted-extension.zip`}
+              download="vinted-guardaroba-extension.zip"
+              className={`btn btn-sm w-full ${extUpToDate ? "btn-ghost" : "btn-primary"}`}
+            >
+              <Download size={14} strokeWidth={1.75} />
+              {extUpToDate
+                ? `Scarica estensione (.zip · v${MIN_EXTENSION_VERSION})`
+                : extVersion
+                  ? `Aggiorna estensione (.zip · v${MIN_EXTENSION_VERSION})`
+                  : `Scarica estensione Chrome (.zip · v${MIN_EXTENSION_VERSION})`}
+            </a>
+
+            <button
+              type="button"
+              onClick={() => setGuideOpen((v) => !v)}
+              className="flex w-full items-center justify-between text-xs font-bold hover:opacity-80"
+              style={{ color: "var(--muted)" }}
+            >
+              <span>Come installarla o aggiornarla in 3 passi</span>
+              <ChevronDown
+                size={14}
+                strokeWidth={2}
+                className={guideOpen ? "rotate-180 transition-transform" : "transition-transform"}
+              />
+            </button>
+
+            {guideOpen && (
+              <ol
+                className="list-decimal space-y-1 rounded-lg border pl-6 pr-3 py-2.5 text-xs"
+                style={{
+                  borderColor: "var(--line)",
+                  background: "var(--paper)",
+                  color: "var(--muted)",
+                }}
+              >
+                <li>Estrai lo <code>.zip</code> sovrascrivendo la cartella dell&apos;estensione (es. in Documenti).</li>
+                <li>
+                  Apri <code>chrome://extensions</code> (o <code>edge://extensions</code>) e attiva <strong>Modalità sviluppatore</strong>.
+                </li>
+                <li>
+                  La prima volta usa <strong>Carica estensione non pacchettizzata</strong>; per aggiornare premi l&apos;icona <strong>Ricarica</strong>.
+                </li>
+              </ol>
             )}
           </div>
         </section>
@@ -292,12 +213,6 @@ export function ServerView({
                 <dt className="text-xs" style={{ color: "var(--muted)" }}>Modalità predefinita</dt>
                 <dd className="font-bold">
                   {overview.config.default_mode === "publish" ? "Pubblica subito" : "Bozza"}
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs" style={{ color: "var(--muted)" }}>Display Xvfb</dt>
-                <dd className="font-mono text-xs font-bold">
-                  {overview.config.display || "Non rilevato"}
                 </dd>
               </div>
               <div>
@@ -340,7 +255,7 @@ export function ServerView({
             <div className="min-w-0 flex-1">
               <span className="field-label mb-0.5">Ottimizzazione foto Vinted</span>
               <p className="text-xs" style={{ color: "var(--muted)" }}>
-                Upload e pubblicazione riducono già in automatico foto HEIC o troppo grandi; usa questo comando per snellire subito i file presenti in <code>SYNC_DIR</code>.
+                Upload e invio all&apos;estensione riducono già in automatico foto HEIC o troppo grandi; usa questo comando per snellire subito i file presenti in <code>SYNC_DIR</code>.
               </p>
             </div>
             <button

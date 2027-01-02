@@ -1,23 +1,32 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
-import { ListChecks, Loader2, Plus, RefreshCw, RotateCcw, Save, Square, Trash2 } from "lucide-react";
-import { SeamProgress } from "../components/SeamProgress";
-import type {
-  JobEvent,
-  JobRecord,
-  ProductTypeTemplate,
-  StyleResponse,
-  TemplatesConfig,
-} from "../types";
-import { formatRelativeDate, VINTED_CONDITIONS } from "../utils";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  ListChecks,
+  Loader2,
+  Plus,
+  Puzzle,
+  RotateCcw,
+  Save,
+  Trash2,
+} from "lucide-react";
+import type { ProductTypeTemplate, StyleResponse, TemplatesConfig } from "../types";
+import {
+  formatRelativeDate,
+  getInstalledExtensionVersion,
+  isExtensionUpToDate,
+  loadVintedProfileUrl,
+  MIN_EXTENSION_VERSION,
+  saveVintedProfileUrl,
+  VINTED_CONDITIONS,
+} from "../utils";
 
 interface StileViewProps {
   styleData: StyleResponse | null;
   templates: TemplatesConfig | null;
-  job: JobRecord | null;
-  events: JobEvent[];
-  onStartFetchStyle: () => void;
-  onStopJob: () => void;
   onSaveTemplates: (tpl: TemplatesConfig) => Promise<void>;
   onResetTemplates: () => Promise<void>;
   onOpenStandardize: () => void;
@@ -29,40 +38,60 @@ const TONES: { id: TemplatesConfig["tone"]; label: string; hint: string }[] = [
   { id: "cordiale", label: "Cordiale", hint: "Caloroso e rassicurante" },
 ];
 
+function cleanBaseUrl(raw: string): string {
+  return raw.trim().replace(/#.*$/, "");
+}
+
+function isVintedProfileUrl(raw: string): boolean {
+  const clean = cleanBaseUrl(raw);
+  return /^https:\/\/(?:www\.)?vinted\.[a-z.]+\/member\/[^/?#]+/i.test(clean);
+}
+
 export function StileView({
   styleData,
   templates,
-  job,
-  events,
-  onStartFetchStyle,
-  onStopJob,
   onSaveTemplates,
   onResetTemplates,
   onOpenStandardize,
 }: StileViewProps) {
   const [draft, setDraft] = useState<TemplatesConfig | null>(templates);
   const [saving, setSaving] = useState(false);
+  const [extVersion, setExtVersion] = useState<string>(() => getInstalledExtensionVersion());
+  const [profileUrl, setProfileUrl] = useState<string>(() => loadVintedProfileUrl());
+
+  const extUpToDate = isExtensionUpToDate(extVersion);
+  const validProfile = isVintedProfileUrl(profileUrl);
+  const styleLaunchUrl = validProfile
+    ? `${cleanBaseUrl(profileUrl)}#vp_action=style`
+    : "https://www.vinted.it";
 
   useEffect(() => {
     if (templates) setDraft(templates);
   }, [templates]);
 
-  const isFetching = job?.status === "running" && job.kind === "fetch-style";
-  const anyRunning = job?.status === "running";
+  useEffect(() => {
+    const syncExt = () => setExtVersion(getInstalledExtensionVersion());
+    syncExt();
+    const timer = window.setTimeout(syncExt, 600);
 
-  const live = useMemo(() => {
-    if (!job || job.kind !== "fetch-style") return null;
-    let total = 0;
-    let done = 0;
-    for (const ev of events) {
-      if (ev.type === "style_total") total = Number(ev.payload.total || 0);
-      if (ev.type === "style_item") done = Number(ev.payload.index || done + 1);
-    }
-    const pct = total > 0 ? Math.round((done / total) * 100) : isFetching ? 12 : 0;
-    return { total, done, pct };
-  }, [job, events, isFetching]);
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ url?: string }>).detail;
+      const next = (detail?.url || loadVintedProfileUrl()).trim();
+      if (next) setProfileUrl(next);
+    };
+    window.addEventListener("vp-profile-updated", onProfileUpdated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("vp-profile-updated", onProfileUpdated);
+    };
+  }, []);
 
   const listings = styleData?.listings || [];
+
+  function handleProfileChange(val: string) {
+    setProfileUrl(val);
+    saveVintedProfileUrl(val);
+  }
 
   async function handleSave() {
     if (!draft) return;
@@ -436,42 +465,72 @@ export function StileView({
 
         {/* TAB 2: Existing Vinted Style Cache */}
         <Tabs.Content value="vinted" className="space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <p className="text-sm" style={{ color: "var(--muted)" }}>
-              Inserzioni scaricate dal tuo profilo Vinted usate come riferimento aggiuntivo di tono e fascia prezzi.
-            </p>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={anyRunning}
-                onClick={onStartFetchStyle}
-              >
-                <RefreshCw size={14} strokeWidth={1.75} className={isFetching ? "animate-spin" : ""} />
-                Aggiorna da Vinted
-              </button>
-              {isFetching && (
-                <button type="button" className="btn btn-ghost btn-sm" onClick={onStopJob}>
-                  <Square size={13} strokeWidth={2} />
-                  Stop
-                </button>
+          <section className="paper-card p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <Puzzle size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+                  <h2 className="font-display text-base font-bold">Sincronizza dal tuo browser PC</h2>
+                </div>
+                <p className="mt-1 text-xs" style={{ color: "var(--muted)" }}>
+                  L&apos;estensione legge gli annunci attivi dal tuo profilo Vinted nel browser locale e li invia a Oracle come riferimento aggiuntivo di tono e fascia prezzi.
+                </p>
+              </div>
+              {extUpToDate ? (
+                <span
+                  className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-bold"
+                  style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+                >
+                  <CheckCircle2 size={13} strokeWidth={2} />
+                  Estensione v{extVersion}
+                </span>
+              ) : (
+                <a
+                  href={`${import.meta.env.BASE_URL}vinted-extension.zip`}
+                  download="vinted-guardaroba-extension.zip"
+                  className="btn btn-primary btn-sm shrink-0"
+                >
+                  <Download size={14} strokeWidth={1.75} />
+                  {extVersion ? `Aggiorna (v${MIN_EXTENSION_VERSION})` : `Scarica estensione`}
+                </a>
               )}
             </div>
-          </div>
 
-          {isFetching && live && (
-            <section className="paper-card p-5 space-y-2.5">
-              <div className="flex items-center justify-between text-sm font-bold">
-                <span>Scarico inserzioni di riferimento da Vinted</span>
-                {live.total > 0 && (
-                  <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-                    {live.done} / {live.total}
-                  </span>
-                )}
+            {extVersion && !extUpToDate && (
+              <div
+                className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold"
+                style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+              >
+                <AlertCircle size={14} strokeWidth={2} />
+                Rilevata v{extVersion}: aggiorna alla v{MIN_EXTENSION_VERSION} per sincronizzare lo stile in locale.
               </div>
-              <SeamProgress percent={live.pct} active={true} />
-            </section>
-          )}
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
+              <div>
+                <label className="field-label" htmlFor="style-profile-url">
+                  URL del tuo profilo Vinted
+                </label>
+                <input
+                  id="style-profile-url"
+                  type="url"
+                  className="field-input font-mono text-xs"
+                  placeholder="https://www.vinted.it/member/123456-tuonome"
+                  value={profileUrl}
+                  onChange={(e) => handleProfileChange(e.target.value)}
+                />
+              </div>
+              <a
+                href={styleLaunchUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-primary btn-sm shrink-0"
+              >
+                {validProfile ? "Apri profilo Vinted (Stile AI)" : "Apri Vinted"}
+                <ExternalLink size={13} strokeWidth={1.75} />
+              </a>
+            </div>
+          </section>
 
           <section className="paper-card flex flex-wrap items-center justify-between gap-4 p-5">
             <div>
@@ -495,7 +554,7 @@ export function StileView({
             <div className="paper-panel p-8 text-center">
               <p className="font-display text-base font-bold">Nessun riferimento di stile salvato</p>
               <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
-                Premi <strong>Aggiorna da Vinted</strong> per scaricare gli ultimi annunci del tuo profilo.
+                Clicca <strong>Apri profilo Vinted (Stile AI)</strong> e poi <strong>Sincronizza stile su Oracle</strong> dal pannello dell&apos;estensione.
               </p>
             </div>
           ) : (

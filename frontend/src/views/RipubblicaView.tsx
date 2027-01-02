@@ -1,488 +1,223 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  CheckSquare,
+  AlertCircle,
+  CheckCircle2,
+  Download,
   ExternalLink,
+  Puzzle,
   RotateCw,
-  ShieldAlert,
-  Square,
-  SquareCheck,
 } from "lucide-react";
-import { SeamProgress } from "../components/SeamProgress";
-import type { DryRunItem, JobEvent, JobRecord } from "../types";
-import { formatEuro, formatRelativeDate } from "../utils";
+import {
+  getInstalledExtensionVersion,
+  isExtensionUpToDate,
+  loadVintedProfileUrl,
+  MIN_EXTENSION_VERSION,
+  saveVintedProfileUrl,
+} from "../utils";
 
-interface RipubblicaViewProps {
-  job: JobRecord | null;
-  events: JobEvent[];
-  lastDryRun: DryRunItem[];
-  lastDryRunAt: string | null;
-  onStartRepublish: (opts: {
-    dry_run: boolean;
-    limit?: number | null;
-    only?: string[] | null;
-  }) => void;
-  onStopJob: () => void;
+const DEFAULT_VINTED_URL = "https://www.vinted.it";
+
+function cleanBaseUrl(raw: string): string {
+  return raw.trim().replace(/#.*$/, "");
 }
 
-interface RackItem {
-  id: string;
-  title?: string;
-  price?: number;
-  meta?: string;
-  state: "work" | "ok" | "err" | "skip";
-  message: string;
-  new_url?: string;
+function isVintedProfileUrl(raw: string): boolean {
+  const clean = cleanBaseUrl(raw);
+  return /^https:\/\/(?:www\.)?vinted\.[a-z.]+\/member\/[^/?#]+/i.test(clean);
 }
 
-export function RipubblicaView({
-  job,
-  events,
-  lastDryRun,
-  lastDryRunAt,
-  onStartRepublish,
-  onStopJob,
-}: RipubblicaViewProps) {
-  const [mode, setMode] = useState<"dry" | "real">("dry");
-  const [onlyText, setOnlyText] = useState("");
-  const [limitText, setLimitText] = useState("");
-  const [armed, setArmed] = useState(false);
-  const [selectedDryIds, setSelectedDryIds] = useState<Set<string>>(new Set());
+export function RipubblicaView() {
+  const [extVersion, setExtVersion] = useState<string>(() => getInstalledExtensionVersion());
+  const [profileUrl, setProfileUrl] = useState<string>(() => loadVintedProfileUrl());
 
-  const selectableDry = useMemo(
-    () => lastDryRun.filter((d) => !d.skippable && d.status === "scraped (dry-run)"),
-    [lastDryRun],
-  );
+  const extUpToDate = isExtensionUpToDate(extVersion);
+  const validProfile = isVintedProfileUrl(profileUrl);
+  const launchUrl = validProfile
+    ? `${cleanBaseUrl(profileUrl)}#vp_action=republish`
+    : DEFAULT_VINTED_URL;
 
   useEffect(() => {
-    setSelectedDryIds(new Set(selectableDry.map((d) => d.id)));
-  }, [lastDryRunAt, selectableDry.length]);
+    const syncExt = () => setExtVersion(getInstalledExtensionVersion());
+    syncExt();
+    const timer = window.setTimeout(syncExt, 600);
 
-  useEffect(() => {
-    setArmed(false);
-  }, [mode, onlyText, limitText]);
+    const onProfileUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ url?: string }>).detail;
+      const next = (detail?.url || loadVintedProfileUrl()).trim();
+      if (next) setProfileUrl(next);
+    };
+    window.addEventListener("vp-profile-updated", onProfileUpdated);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("vp-profile-updated", onProfileUpdated);
+    };
+  }, []);
 
-  const isRepublishing = job?.status === "running" && job.kind === "republish";
-  const anyRunning = job?.status === "running";
-
-  const live = useMemo(() => {
-    if (!job || job.kind !== "republish") return null;
-    let total = 0;
-    let dryRun = Boolean(job.params.dry_run);
-    let countdown = 0;
-    const items = new Map<string, RackItem>();
-    const logs: string[] = [];
-
-    for (const ev of events) {
-      if (ev.type === "log") logs.push(String(ev.payload.message || ""));
-      if (ev.type === "delay") countdown = Number(ev.payload.remaining || 0);
-      if (ev.type === "republish_total") {
-        total = Number(ev.payload.total || 0);
-        dryRun = Boolean(ev.payload.dry_run);
-        logs.push(`Trovati ${total} annunci.`);
-      }
-      if (ev.type === "republish_item") {
-        const id = String(ev.payload.id || "");
-        const prev = items.get(id);
-        const parts = [
-          ev.payload.catalog_name ? String(ev.payload.catalog_name) : "",
-          ev.payload.brand ? String(ev.payload.brand) : "",
-          ev.payload.size ? `Taglia ${ev.payload.size}` : "",
-          ev.payload.photo_count ? `${ev.payload.photo_count} foto` : "",
-        ].filter(Boolean);
-        const next: RackItem = {
-          id,
-          title: ev.payload.title ? String(ev.payload.title) : prev?.title,
-          price: typeof ev.payload.price === "number" ? ev.payload.price : prev?.price,
-          meta: parts.length ? parts.join(" · ") : prev?.meta,
-          state: (ev.payload.state as RackItem["state"]) || prev?.state || "work",
-          message: String(ev.payload.message || prev?.message || ""),
-          new_url: ev.payload.new_url ? String(ev.payload.new_url) : prev?.new_url,
-        };
-        items.set(id, next);
-        logs.push(`[${id}] ${next.title || ""} — ${next.message}`);
-      }
-    }
-
-    const list = Array.from(items.values());
-    const done = list.filter((i) => i.state !== "work").length;
-    const ok = list.filter((i) => i.state === "ok").length;
-    const err = list.filter((i) => i.state === "err").length;
-    const pct = total > 0 ? Math.round((done / total) * 100) : isRepublishing ? 8 : 0;
-    return { total, done, ok, err, dryRun, pct, countdown, list, logs };
-  }, [job, events, isRepublishing]);
-
-  const failedIds = useMemo(
-    () => (live ? live.list.filter((i) => i.state === "err").map((i) => i.id) : []),
-    [live],
-  );
-
-  function parseOnlyIds(raw: string): string[] {
-    return raw
-      .replace(/[\s;]+/g, ",")
-      .split(",")
-      .map((s) => s.trim())
-      .filter((s) => /^\d+$/.test(s));
-  }
-
-  function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (mode === "real" && !armed) {
-      setArmed(true);
-      return;
-    }
-    setArmed(false);
-    const only = parseOnlyIds(onlyText);
-    const limit = /^\d+$/.test(limitText.trim()) ? parseInt(limitText.trim(), 10) : null;
-    onStartRepublish({
-      dry_run: mode === "dry",
-      limit,
-      only: only.length ? only : null,
-    });
-  }
-
-  function toggleDryId(id: string) {
-    setSelectedDryIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }
-
-  function loadSelectedDryIntoForm() {
-    const ids = Array.from(selectedDryIds);
-    if (!ids.length) return;
-    setOnlyText(ids.join(", "));
-    setLimitText("");
-    setMode("real");
-    setArmed(true);
+  function handleProfileChange(val: string) {
+    setProfileUrl(val);
+    saveVintedProfileUrl(val);
   }
 
   return (
     <div className="space-y-6">
-      <header className="space-y-3">
-        <div>
-          <h1 className="font-display text-3xl font-extrabold leading-tight sm:text-4xl">
-            {live && live.total > 0 ? `${live.done} di ${live.total}` : "Ripubblica il guardaroba"}
-          </h1>
-          <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
-            {live && live.total > 0
-              ? live.dryRun
-                ? isRepublishing
-                  ? "Controllo in corso: nessun annuncio viene modificato."
-                  : "Controllo completato: seleziona qui sotto quali annunci ripubblicare."
-                : `${live.ok} ripubblicati, ${live.err} con errori${isRepublishing ? ", lavoro in corso" : ""}.`
-              : "Ogni annuncio viene ricreato come nuovo, poi il vecchio viene cancellato. Venduti e riservati vengono saltati."}
-          </p>
-        </div>
-
-        <SeamProgress
-          percent={live?.pct ?? 0}
-          active={isRepublishing}
-          countdown={live?.countdown}
-        />
+      <header>
+        <h1 className="font-display text-3xl font-extrabold leading-tight sm:text-4xl">
+          Ripubblica dal tuo browser PC
+        </h1>
+        <p className="mt-1 text-sm sm:text-base" style={{ color: "var(--muted)" }}>
+          Riporta in cima i tuoi annunci direttamente dal tuo Chrome / Edge già loggato su Vinted (zero blocchi IP Oracle).
+        </p>
       </header>
 
-      <div className="grid gap-6 lg:grid-cols-[310px_1fr] lg:items-start">
-        {/* Controls */}
-        <form onSubmit={handleSubmit} className="paper-card p-5 space-y-5 lg:sticky lg:top-6">
-          <fieldset className="space-y-2.5">
-            <legend className="field-label">Cosa fare</legend>
-            <label
-              className="flex cursor-pointer items-start gap-3 rounded-lg border p-3"
-              style={{
-                borderColor: mode === "dry" ? "var(--thread)" : "var(--line)",
-                background: mode === "dry" ? "var(--thread-soft)" : "var(--surface)",
-              }}
+      <div className="grid gap-6 lg:grid-cols-[340px_1fr] lg:items-start">
+        {/* Launch Card */}
+        <section className="paper-card p-5 space-y-4">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Puzzle size={17} strokeWidth={1.75} style={{ color: "var(--thread)" }} />
+              <h2 className="font-display text-base font-bold">Ripubblica in locale</h2>
+            </div>
+            <span
+              className="rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide"
+              style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
             >
-              <input
-                type="radio"
-                name="repub-mode"
-                checked={mode === "dry"}
-                onChange={() => setMode("dry")}
-                className="mt-1"
-                style={{ accentColor: "var(--thread)" }}
-              />
-              <div>
-                <div className="text-sm font-bold">Solo controllo (dry-run)</div>
-                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
-                  Legge gli annunci e crea la lista selezionabile. Non cambia nulla.
-                </p>
-              </div>
-            </label>
-
-            <label
-              className="flex cursor-pointer items-start gap-3 rounded-lg border p-3"
-              style={{
-                borderColor: mode === "real" ? "var(--err)" : "var(--line)",
-                background: mode === "real" ? "var(--err-soft)" : "var(--surface)",
-              }}
-            >
-              <input
-                type="radio"
-                name="repub-mode"
-                checked={mode === "real"}
-                onChange={() => setMode("real")}
-                className="mt-1"
-                style={{ accentColor: "var(--err)" }}
-              />
-              <div>
-                <div className="text-sm font-bold">Ripubblica davvero</div>
-                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
-                  Crea il nuovo annuncio, poi cancella il vecchio. Se un passaggio fallisce, il vecchio resta.
-                </p>
-              </div>
-            </label>
-          </fieldset>
-
-          <div>
-            <label className="field-label" htmlFor="repub-only">
-              Solo questi annunci (ID)
-            </label>
-            <textarea
-              id="repub-only"
-              rows={3}
-              className="field-input resize-y font-mono text-xs"
-              placeholder="Vuoto = tutto il guardaroba"
-              value={onlyText}
-              onChange={(e) => setOnlyText(e.target.value)}
-            />
+              PC
+            </span>
           </div>
 
-          <div>
-            <label className="field-label" htmlFor="repub-limit">
-              Al massimo (opzionale)
+          {extUpToDate ? (
+            <div
+              className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold"
+              style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+            >
+              <CheckCircle2 size={14} strokeWidth={2} />
+              Estensione pronta (v{extVersion})
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {extVersion && (
+                <div
+                  className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold"
+                  style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                >
+                  <AlertCircle size={14} strokeWidth={2} />
+                  Rilevata v{extVersion}: serve almeno v{MIN_EXTENSION_VERSION}
+                </div>
+              )}
+              <a
+                href={`${import.meta.env.BASE_URL}vinted-extension.zip`}
+                download="vinted-guardaroba-extension.zip"
+                className="btn btn-primary btn-sm w-full"
+              >
+                <Download size={14} strokeWidth={1.75} />
+                {extVersion
+                  ? `Aggiorna estensione (.zip · v${MIN_EXTENSION_VERSION})`
+                  : `Scarica estensione Chrome (.zip · v${MIN_EXTENSION_VERSION})`}
+              </a>
+            </div>
+          )}
+
+          <div className="space-y-1.5">
+            <label className="field-label" htmlFor="repub-profile-url">
+              URL del tuo profilo Vinted
             </label>
             <input
-              id="repub-limit"
-              type="number"
-              min={1}
-              className="field-input tabular-nums"
-              placeholder="tutti"
-              value={limitText}
-              onChange={(e) => setLimitText(e.target.value)}
+              id="repub-profile-url"
+              type="url"
+              className="field-input font-mono text-xs"
+              placeholder="https://www.vinted.it/member/123456-tuonome"
+              value={profileUrl}
+              onChange={(e) => handleProfileChange(e.target.value)}
             />
+            <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+              Si aggiorna automaticamente la prima volta che apri il tuo profilo con l&apos;estensione attiva.
+            </p>
           </div>
 
-          {armed && (
-            <div
-              className="flex items-start gap-2 rounded-lg p-3 text-xs font-bold"
-              style={{ background: "var(--err-soft)", color: "var(--err)" }}
+          <a
+            href={launchUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary w-full"
+          >
+            <RotateCw size={15} strokeWidth={1.75} />
+            {validProfile ? "Apri guardaroba Vinted (Ripubblica)" : "Apri Vinted per rilevare profilo"}
+            <ExternalLink size={13} strokeWidth={1.75} />
+          </a>
+        </section>
+
+        {/* Visual 3-step guide */}
+        <section className="paper-card p-5 space-y-5">
+          <div>
+            <h2 className="font-display text-lg font-bold">Come funziona la ripubblicazione assistita</h2>
+            <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
+              L&apos;estensione legge e ricompila tutto nel tuo browser senza mai cliccare <strong>Carica</strong> o <strong>Elimina</strong> al posto tuo.
+            </p>
+          </div>
+
+          <ol className="space-y-3">
+            <li
+              className="flex gap-3 rounded-lg border p-3.5"
+              style={{ borderColor: "var(--line)", background: "var(--surface)" }}
             >
-              <ShieldAlert size={16} strokeWidth={1.75} className="mt-0.5 shrink-0" />
-              <span>
-                I vecchi annunci verranno cancellati solo dopo che il nuovo è online. Conferma per partire.
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold"
+                style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+              >
+                1
               </span>
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="submit"
-              disabled={anyRunning}
-              className={`btn flex-1 ${armed ? "btn-danger" : "btn-primary"}`}
-            >
-              <RotateCw size={15} strokeWidth={1.75} />
-              {armed
-                ? "Conferma e ripubblica"
-                : mode === "dry"
-                  ? "Avvia controllo"
-                  : "Ripubblica"}
-            </button>
-            {isRepublishing && (
-              <button type="button" className="btn btn-ghost" onClick={onStopJob}>
-                <Square size={14} strokeWidth={2} />
-                Stop
-              </button>
-            )}
-          </div>
-
-          {!isRepublishing && failedIds.length > 0 && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm w-full"
-              onClick={() => {
-                setOnlyText(failedIds.join(", "));
-                setLimitText("");
-                setMode("real");
-              }}
-            >
-              Carica solo i {failedIds.length} falliti
-            </button>
-          )}
-        </form>
-
-        {/* Interactive Dry-Run Selector + Hang-Tag Feed */}
-        <div className="space-y-6">
-          {/* Selectable Dry-Run Checklist */}
-          {lastDryRun.length > 0 && !isRepublishing && (
-            <section className="paper-card p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-display text-lg font-bold">
-                    Annunci letti nell&apos;ultimo controllo ({selectableDry.length} pronti)
-                  </h2>
-                  <p className="text-xs" style={{ color: "var(--muted)" }}>
-                    Aggiornato: {formatRelativeDate(lastDryRunAt)} — seleziona quali vuoi ripubblicare davvero.
-                  </p>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-subtle btn-sm"
-                    onClick={() =>
-                      setSelectedDryIds(
-                        selectedDryIds.size === selectableDry.length
-                          ? new Set()
-                          : new Set(selectableDry.map((d) => d.id)),
-                      )
-                    }
-                  >
-                    {selectedDryIds.size === selectableDry.length ? (
-                      <>
-                        <SquareCheck size={14} strokeWidth={1.75} /> Deseleziona
-                      </>
-                    ) : (
-                      <>
-                        <CheckSquare size={14} strokeWidth={1.75} /> Seleziona tutti
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={selectedDryIds.size === 0 || anyRunning}
-                    onClick={loadSelectedDryIntoForm}
-                  >
-                    Prepara {selectedDryIds.size} selezionati
-                  </button>
-                </div>
+              <div>
+                <div className="text-sm font-bold">Apri un singolo annuncio o la coda dal guardaroba</div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  Su ogni tuo annuncio trovi la pillola <strong>Ripubblica questo annuncio</strong>. Sul tuo profilo <code>/member/...</code> trovi la scheda <strong>Ripubblica</strong> con checkbox (venduti e riservati sono già esclusi).
+                </p>
               </div>
+            </li>
 
-              <ul className="space-y-2">
-                {lastDryRun.map((item) => {
-                  const disabled = Boolean(item.skippable || item.status !== "scraped (dry-run)");
-                  const checked = selectedDryIds.has(item.id);
-                  return (
-                    <li
-                      key={item.id}
-                      className="flex items-start gap-3 rounded-lg border p-3"
-                      style={{
-                        borderColor: checked && !disabled ? "var(--thread)" : "var(--line)",
-                        background: disabled ? "var(--surface)" : "var(--tag)",
-                        opacity: disabled ? 0.65 : 1,
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={disabled}
-                        checked={checked && !disabled}
-                        onChange={() => toggleDryId(item.id)}
-                        className="mt-1 h-4 w-4 shrink-0"
-                        style={{ accentColor: "var(--thread)" }}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline justify-between gap-3">
-                          <span className="font-display truncate text-sm font-bold">
-                            {item.title || `Annuncio ${item.id}`}
-                          </span>
-                          <span className="tabular-nums shrink-0 text-sm font-bold">
-                            {item.price ? formatEuro(item.price) : "—"}
-                          </span>
-                        </div>
-                        <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
-                          ID {item.id}
-                          {item.catalog_name ? ` · ${item.catalog_name}` : ""}
-                          {item.brand ? ` · ${item.brand}` : ""}
-                          {item.size ? ` · ${item.size}` : ""}
-                          {item.photo_count ? ` · ${item.photo_count} foto` : ""}
-                        </p>
-                        {disabled && (
-                          <p className="mt-0.5 text-xs font-bold" style={{ color: "var(--muted)" }}>
-                            {item.status}
-                          </p>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </section>
-          )}
+            <li
+              className="flex gap-3 rounded-lg border p-3.5"
+              style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+            >
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold"
+                style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+              >
+                2
+              </span>
+              <div>
+                <div className="text-sm font-bold">Verifica il nuovo modulo e premi Carica</div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  L&apos;estensione copia foto, titolo, descrizione, prezzo, categoria, marca, taglia, condizioni e colori su <code>/items/new</code>. Controlli e clicchi <strong>Carica</strong> tu stesso.
+                </p>
+              </div>
+            </li>
 
-          {/* Live Hang-Tag Rack */}
-          {live && live.list.length > 0 ? (
-            <section className="space-y-3" aria-live="polite">
-              <ul className="space-y-3">
-                {live.list.map((t) => (
-                  <li key={t.id} className="hang-tag" data-state={t.state}>
-                    <div className="flex items-baseline justify-between gap-3">
-                      <h3 className="font-display text-base font-bold">
-                        {t.title || `Annuncio ${t.id}`}
-                      </h3>
-                      {t.price !== undefined && t.price > 0 && (
-                        <span className="tabular-nums shrink-0 text-sm font-bold">
-                          {formatEuro(t.price)}
-                        </span>
-                      )}
-                    </div>
-                    <p
-                      className="mt-1 text-sm"
-                      style={{
-                        color:
-                          t.state === "ok"
-                            ? "var(--ok)"
-                            : t.state === "err"
-                              ? "var(--err)"
-                              : "var(--muted)",
-                      }}
-                    >
-                      {t.message}
-                      {t.new_url && (
-                        <>
-                          {" "}
-                          <a
-                            href={t.new_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 font-bold underline"
-                            style={{ color: "var(--thread)" }}
-                          >
-                            Apri il nuovo
-                            <ExternalLink size={12} strokeWidth={1.75} />
-                          </a>
-                        </>
-                      )}
-                    </p>
-                    {t.meta && (
-                      <p className="mt-1.5 text-xs" style={{ color: "var(--muted)" }}>
-                        {t.meta}
-                      </p>
-                    )}
-                  </li>
-                ))}
-              </ul>
+            <li
+              className="flex gap-3 rounded-lg border p-3.5"
+              style={{ borderColor: "var(--line)", background: "var(--surface)" }}
+            >
+              <span
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-bold"
+                style={{ background: "var(--thread-soft)", color: "var(--thread)" }}
+              >
+                3
+              </span>
+              <div>
+                <div className="text-sm font-bold">Elimina il vecchio solo dopo la creazione</div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--muted)" }}>
+                  Appena il nuovo annuncio è online, compare il pulsante per aprire il vecchio annuncio, eliminarlo manualmente in sicurezza e passare subito al prossimo in coda.
+                </p>
+              </div>
+            </li>
+          </ol>
 
-              {live.logs.length > 0 && (
-                <details className="paper-panel p-3.5 text-sm">
-                  <summary className="cursor-pointer font-bold" style={{ color: "var(--muted)" }}>
-                    Log dettagliato ({live.logs.length} righe)
-                  </summary>
-                  <pre className="mt-3 max-h-72 overflow-auto whitespace-pre-wrap font-mono text-xs">
-                    {live.logs.join("\n")}
-                  </pre>
-                </details>
-              )}
-            </section>
-          ) : lastDryRun.length === 0 ? (
-            <div className="paper-panel p-8 text-center">
-              <p className="font-display text-base font-bold">Nessuna ripubblicazione avviata</p>
-              <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
-                Avvia prima <strong>Solo controllo</strong> per leggere i tuoi annunci da Vinted (sul display virtuale Xvfb di Oracle) e scegliere quali ripubblicare.
-              </p>
-            </div>
-          ) : null}
-        </div>
+          <p
+            className="border-t pt-3 text-xs"
+            style={{ borderColor: "var(--line)", color: "var(--muted)" }}
+          >
+            Nota: per usi da riga di comando su un PC con connessione domestica, il comando locale <code>vinted republish</code> resta comunque disponibile invariato.
+          </p>
+        </section>
       </div>
     </div>
   );

@@ -1,4 +1,4 @@
-/* Popup UI controller for Guardaroba — Compilatore Vinted. */
+/* Popup UI controller for Guardaroba — Compilatore Vinted (v0.3.0). */
 (function () {
   "use strict";
 
@@ -16,6 +16,10 @@
   const tabApproved = document.getElementById("tab-approved");
   const tabAnalyzed = document.getElementById("tab-analyzed");
   const itemsBody = document.getElementById("items-body");
+  const linkProfile = document.getElementById("link-profile");
+  const repubBanner = document.getElementById("republish-banner");
+  const repubBannerText = document.getElementById("republish-banner-text");
+  const repubResumeLink = document.getElementById("republish-resume-link");
 
   let activeTab = "approved";
   let items = [];
@@ -124,7 +128,38 @@
     });
   }
 
+  async function loadProfileAndRepublish() {
+    try {
+      const pResp = await sendMsg({ action: "GET_PROFILE_URL" });
+      if (pResp && pResp.url && linkProfile) {
+        linkProfile.href = pResp.url;
+      }
+    } catch {
+      // ignore
+    }
+
+    try {
+      const rResp = await sendMsg({ action: "GET_REPUBLISH_STATE" });
+      const rep = rResp && rResp.republish;
+      if (rep && (rep.stage === "filling" || rep.stage === "awaiting_delete") && rep.activeDraft) {
+        repubBanner.classList.remove("hidden");
+        if (rep.stage === "awaiting_delete" && rep.activeDraft.sourceUrl) {
+          repubBannerText.textContent = "Vecchio annuncio da eliminare";
+          repubResumeLink.href = `${rep.activeDraft.sourceUrl}#vp_delete_old=1`;
+        } else {
+          repubBannerText.textContent = "Ripubblicazione in corso";
+          repubResumeLink.href = "https://www.vinted.it/items/new#vp_republish=1";
+        }
+      } else {
+        repubBanner.classList.add("hidden");
+      }
+    } catch {
+      repubBanner.classList.add("hidden");
+    }
+  }
+
   async function loadAll() {
+    await loadProfileAndRepublish();
     try {
       const cfgResp = await sendMsg({ action: "GET_CONFIG" });
       const cfg = cfgResp.config || { baseUrl: "", token: "" };
