@@ -1,4 +1,4 @@
-# Guardaroba — Compilatore Vinted (Estensione Chrome / Edge `v0.3.0`)
+# Guardaroba — Compilatore Vinted (Estensione Chrome / Edge `v0.3.1`)
 
 Estensione leggera (Manifest V3, zero build step) che esegue **tutte** le operazioni verso `vinted.it` direttamente nel tuo browser già loggato (IP normale di casa), evitando blocchi da IP datacenter di Oracle Cloud.
 
@@ -10,7 +10,7 @@ Estensione leggera (Manifest V3, zero build step) che esegue **tutte** le operaz
 2. Estrai lo `.zip` in una cartella stabile (es. `Documenti\vinted-guardaroba-extension`, sovrascrivendo i file se stai aggiornando).
 3. Apri `chrome://extensions` (o `edge://extensions`), attiva **Modalità sviluppatore**.
 4. Prima installazione: **Carica estensione non pacchettizzata** → scegli la cartella estratta (quella che contiene `manifest.json`).
-   Aggiornamento: clicca l'icona **Ricarica** sulla scheda dell'estensione e verifica la versione **`0.3.0`**.
+   Aggiornamento: clicca l'icona **Ricarica** sulla scheda dell'estensione e verifica la versione **`0.3.1`**.
 
 ## Funzioni incluse
 

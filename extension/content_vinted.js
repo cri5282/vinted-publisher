@@ -115,11 +115,17 @@
   function detectRoute() {
     const p = location.pathname.replace(/\/+$/, "");
     if (p === "/items/new") return "new";
-    if (/^\/member\/(register|signup|login|general)\b/i.test(p) || /^\/(login|signup)\b/i.test(p)) {
+    if (/^\/member\/(register|signup|login)\b/i.test(p) || /^\/(login|signup)\b/i.test(p)) {
       return "auth";
     }
     if (/^\/items\/\d+(?:[-/]|$)/.test(p) && !/\/edit$/.test(p)) return "post_publish_item";
-    if (/^\/member\/\d+(?:[-/]|$)/.test(p)) return "post_publish_member";
+    if (
+      /^\/member\/\d+(?:[-/]|$)/.test(p) ||
+      /^\/member\/general\/items\b/i.test(p) ||
+      /^\/closet\b/i.test(p)
+    ) {
+      return "post_publish_member";
+    }
     return "other";
   }
 
@@ -1183,11 +1189,11 @@
       if (warnings.length > 0) {
         setStatus(
           "warn",
-          "Modulo compilato — controlla questi campi e poi premi Carica su Vinted",
+          "Modulo compilato — controlla questi campi e premi Carica su Vinted (si aggiornerà in automatico)",
           warnings,
         );
       } else {
-        setStatus("ok", "Modulo compilato — controlla e premi Carica su Vinted", []);
+        setStatus("ok", "Modulo compilato — premi Carica su Vinted (si aggiornerà in automatico su Guardaroba)", []);
       }
     } catch (e) {
       setStatus("err", e && e.message ? e.message : "Errore durante la compilazione.", []);
@@ -1271,7 +1277,7 @@
 
   async function findNewlyPublishedListingUrl(expectedTitle, allowFirstFallback) {
     const form = globalThis.VPForm;
-    const deadline = Date.now() + Math.max(250, Math.round(2500 * timingFactor()));
+    const deadline = Date.now() + Math.max(250, Math.round(6000 * timingFactor()));
     const expectedNorm = form.norm(expectedTitle || "");
     const expectedWords = expectedNorm.split(" ").filter((w) => w.length >= 3);
 
@@ -1581,30 +1587,53 @@
       }
 
       if (!active || !active.folder) {
-        if (route === "post_publish_item") {
-          try {
-            const lpResp = await sendMsg({ action: "GET_LAST_PUBLISHED" });
-            const lp = lpResp.lastPublished;
-            if (
-              lp &&
-              lp.folder &&
-              lp.listingUrl === currentUrl &&
-              Date.now() - Number(lp.publishedAt || 0) <= LAST_PUBLISHED_TTL_MS
-            ) {
+        try {
+          const lpResp = await sendMsg({ action: "GET_LAST_PUBLISHED" });
+          const lp = lpResp.lastPublished;
+          const lpRecent = Boolean(
+            lp && lp.folder && Date.now() - Number(lp.publishedAt || 0) <= LAST_PUBLISHED_TTL_MS,
+          );
+          if (lpRecent) {
+            if (route === "post_publish_item" && (lp.listingUrl === currentUrl || !lp.listingUrl)) {
+              let resolvedUrl = lp.listingUrl || currentUrl;
+              if (!lp.listingUrl) {
+                sendMsg({ action: "ATTACH_LISTING_URL", folder: lp.folder, listing_id: currentUrl }).catch(() => {});
+                resolvedUrl = currentUrl;
+              }
               state.postCard = {
                 mode: "ok",
                 folder: lp.folder,
                 title: lp.title || lp.folder,
-                listingUrl: lp.listingUrl,
+                listingUrl: resolvedUrl,
                 error: "",
               };
               showHost();
               render();
               return;
             }
-          } catch {
-            // ignore
+            if (route === "post_publish_member" || route === "other") {
+              let resolvedUrl = lp.listingUrl || "";
+              if (route === "post_publish_member" && !resolvedUrl) {
+                const found = await findNewlyPublishedListingUrl(lp.title || "", true);
+                if (found && found.url) {
+                  resolvedUrl = found.url;
+                  sendMsg({ action: "ATTACH_LISTING_URL", folder: lp.folder, listing_id: found.url }).catch(() => {});
+                }
+              }
+              state.postCard = {
+                mode: "ok",
+                folder: lp.folder,
+                title: lp.title || lp.folder,
+                listingUrl: resolvedUrl,
+                error: "",
+              };
+              showHost();
+              render();
+              return;
+            }
           }
+        } catch {
+          // ignore
         }
       } else {
         const age = Date.now() - Number(active.startedAt || 0);
@@ -2207,7 +2236,7 @@
         : "";
       const markBtn =
         !state.busy && (state.statusTone === "ok" || state.statusTone === "warn") && state.lastFilledFolder
-          ? `<button type="button" class="vp-btn vp-btn-ok vp-btn-sm" id="vp-mark-pub">Segna già pubblicato</button>`
+          ? `<button type="button" class="vp-link-btn" id="vp-mark-pub" style="align-self:flex-start;margin-top:2px;">Non rilevato? Segna a mano</button>`
           : "";
       bannerHtml = `
         <div class="vp-banner ${toneCls}">
@@ -2393,18 +2422,59 @@
 
   /* --- Passive submit & delete observers (NEVER clicks Carica/Elimina) --- */
 
+  function matchItemByTitle(rawTitle, items) {
+    const form = globalThis.VPForm;
+    if (!form) return null;
+    const normTitle = form.norm(rawTitle || "");
+    if (normTitle.length < 8) return null;
+    const candidates = (items || []).filter(
+      (it) => it && (it.status === "approved" || it.status === "analyzed"),
+    );
+    if (!candidates.length) return null;
+
+    const exact = candidates.filter((it) => {
+      const t = it.listing_data && it.listing_data.title ? it.listing_data.title : "";
+      return form.norm(t) === normTitle;
+    });
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return null;
+
+    const titleWords = Array.from(new Set(normTitle.split(" ").filter((w) => w.length >= 3)));
+    if (!titleWords.length) return null;
+    const titleSet = new Set(titleWords);
+
+    const fuzzy = candidates.filter((it) => {
+      const t = it.listing_data && it.listing_data.title ? it.listing_data.title : "";
+      const candNorm = form.norm(t);
+      const candWords = Array.from(new Set(candNorm.split(" ").filter((w) => w.length >= 3)));
+      if (!candWords.length) return false;
+      const hits = candWords.filter((w) => titleSet.has(w)).length;
+      return hits / Math.max(titleWords.length, candWords.length) >= 0.85;
+    });
+    return fuzzy.length === 1 ? fuzzy[0] : null;
+  }
+
   function isVintedPublishTrigger(target) {
     if (!target || typeof target.closest !== "function") return false;
     if (hostEl && hostEl.contains(target)) return false;
     if (target.closest && target.closest(`#${HOST_ID}`)) return false;
     const btn = target.closest('button, [role="button"], input[type="submit"]');
     if (!btn) return false;
-    const text = String(btn.innerText || btn.textContent || btn.value || "").trim();
-    if (/bozza|draft/i.test(text)) return false;
-    if (btn.matches && btn.matches('[data-testid="upload-form-save-button"]')) return true;
+    if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return false;
+    const rawText = String(btn.innerText || btn.textContent || btn.value || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const testId = String(btn.getAttribute("data-testid") || "");
+    if (/bozza|draft/i.test(rawText) || /bozza|draft/i.test(testId)) return false;
+    if (testId === "upload-form-save-button") return true;
+    if (/upload-form.*(save|submit|publish|upload)|item-upload.*(save|submit|publish)/i.test(testId)) {
+      return true;
+    }
     const btnType = String(btn.getAttribute("type") || btn.type || "").toLowerCase();
     if (btnType === "submit") return true;
-    return /^(carica|aggiungi|pubblica)$/i.test(text);
+    return /^(carica|aggiungi|pubblica|vendi|carica articolo|aggiungi articolo|pubblica annuncio|pubblica articolo|salva e carica|salva e pubblica|upload|add|publish)$/i.test(
+      rawText,
+    );
   }
 
   function isVintedDeleteConfirmTrigger(target) {
@@ -2422,6 +2492,7 @@
   function recordSubmitClicked() {
     if (detectRoute() !== "new") return;
     const ts = Date.now();
+    const liveTitle = String(fieldValue("#title") || "").trim();
     if (state.republish && state.republish.stage === "filling") {
       sendMsg({
         action: "SET_REPUBLISH_SUBMIT_CLICKED",
@@ -2433,7 +2504,7 @@
       sendMsg({
         action: "SET_SUBMIT_CLICKED",
         folder: state.lastFilledFolder,
-        title: state.lastFilledTitle || state.lastFilledFolder,
+        title: liveTitle || state.lastFilledTitle || state.lastFilledFolder,
         submitClickedAt: ts,
       }).catch(() => {});
       return;
@@ -2445,9 +2516,32 @@
           sendMsg({
             action: "SET_SUBMIT_CLICKED",
             folder: active.folder,
-            title: active.title || active.folder,
+            title: liveTitle || active.title || active.folder,
             submitClickedAt: ts,
           }).catch(() => {});
+          return;
+        }
+        if (liveTitle) {
+          const matched = matchItemByTitle(liveTitle, state.items);
+          if (matched && matched.folder) {
+            state.lastFilledFolder = matched.folder;
+            state.lastFilledTitle = liveTitle;
+            sendMsg({
+              action: "SET_ACTIVE_FILL",
+              folder: matched.folder,
+              title: liveTitle,
+              startedAt: ts,
+            })
+              .then(() =>
+                sendMsg({
+                  action: "SET_SUBMIT_CLICKED",
+                  folder: matched.folder,
+                  title: liveTitle,
+                  submitClickedAt: ts,
+                }),
+              )
+              .catch(() => {});
+          }
         }
       })
       .catch(() => {});
@@ -2456,6 +2550,18 @@
   function installSubmitObserver() {
     if (globalThis.__VP_SUBMIT_OBSERVER_INSTALLED) return;
     globalThis.__VP_SUBMIT_OBSERVER_INSTALLED = true;
+
+    document.addEventListener(
+      "pointerdown",
+      (ev) => {
+        if (ev.button !== 0) return;
+        if (detectRoute() !== "new") return;
+        if (isVintedPublishTrigger(ev.target)) {
+          recordSubmitClicked();
+        }
+      },
+      true,
+    );
 
     document.addEventListener(
       "click",
@@ -2567,6 +2673,16 @@
       showHost();
       state.collapsed = false;
       fillItem(String(msg.folder));
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg && msg.action === "AUTO_PUBLISHED_NOTICE" && msg.folder) {
+      if (state.route === "new") {
+        state.lastFilledFolder = null;
+        state.lastFilledTitle = "";
+        setStatus("ok", "Pubblicato e salvato nell'Armadio!", []);
+        refreshData();
+      }
       sendResponse({ ok: true });
       return true;
     }

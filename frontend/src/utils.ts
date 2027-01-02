@@ -10,7 +10,7 @@ export const VINTED_CONDITIONS = [
 
 export const VINTED_GENDERS = ["Donna", "Uomo", "Unisex", "Bambino/a"];
 
-export const MIN_EXTENSION_VERSION = "0.3.0";
+export const MIN_EXTENSION_VERSION = "0.3.1";
 export const VINTED_PROFILE_STORAGE_KEY = "vinted_publisher_profile_url_v1";
 
 export function getInstalledExtensionVersion(): string {

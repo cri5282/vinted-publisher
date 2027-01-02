@@ -1,4 +1,4 @@
-/* Popup UI controller for Guardaroba — Compilatore Vinted (v0.3.0). */
+/* Popup UI controller for Guardaroba — Compilatore Vinted (v0.3.1). */
 (function () {
   "use strict";
 

@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Guardaroba — Compilatore Vinted",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Compila nuovi annunci, ripubblica il guardaroba e sincronizza lo stile su Vinted dal tuo browser, lasciando a te i clic finali.",
-  "permissions": ["storage", "tabs"],
+  "permissions": ["storage", "tabs", "webRequest"],
   "host_permissions": [
     "https://*.ts.net/*",
     "https://*.vinted.net/*",

@@ -20,9 +20,10 @@ def test_extension_manifest_and_referenced_files():
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "0.3.0"
+    assert manifest["version"] == "0.3.1"
     assert "storage" in manifest["permissions"]
     assert "tabs" in manifest["permissions"]
+    assert "webRequest" in manifest["permissions"]
     assert "https://*.vinted.net/*" in manifest["host_permissions"]
 
     refs: list[str] = []
@@ -930,4 +931,393 @@ def test_extension_republish_single_and_wardrobe_style_sync():
             ctx_b.close()
         finally:
             browser.close()
+
+
+def test_extension_background_webrequest_and_tab_auto_publish():
+    bg_path = EXT_DIR / "background.js"
+    script = f"""
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+const code = fs.readFileSync({json.dumps(str(bg_path))}, 'utf8');
+
+const store = {{
+  vp_config: {{ baseUrl: 'https://oracle.example.ts.net', token: 'tok' }},
+}};
+let onMsg = null;
+let onWebReq = null;
+let onTabUpdated = null;
+const fetchCalls = [];
+const tabMsgs = [];
+
+const chrome = {{
+  storage: {{
+    local: {{
+      get: async (k) => ({{ [k]: store[k] }}),
+      set: async (obj) => {{ Object.assign(store, obj); }},
+      remove: async (k) => {{ delete store[k]; }},
+    }},
+  }},
+  runtime: {{
+    onMessage: {{ addListener: (fn) => {{ onMsg = fn; }} }},
+  }},
+  tabs: {{
+    query: async (q) => (q && q.url ? [{{ id: 99 }}] : []),
+    sendMessage: async (tabId, msg) => {{ tabMsgs.push({{ tabId, msg }}); }},
+    create: async () => ({{}}),
+    onUpdated: {{ addListener: (fn) => {{ onTabUpdated = fn; }} }},
+  }},
+  webRequest: {{
+    onCompleted: {{ addListener: (fn) => {{ onWebReq = fn; }} }},
+  }},
+}};
+
+const sandbox = {{
+  chrome,
+  URL,
+  Headers,
+  Date,
+  Set,
+  Array,
+  String,
+  Number,
+  Boolean,
+  Object,
+  RegExp,
+  JSON,
+  btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  fetch: async (url, init = {{}}) => {{
+    fetchCalls.push({{ url: String(url), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null }});
+    return {{
+      ok: true,
+      status: 200,
+      headers: new Headers({{ 'content-type': 'application/json' }}),
+      json: async () => ({{ folder: 'test-formy', status: 'published', listing_data: {{ title: 'Formy Studio - Maglione' }} }}),
+    }};
+  }},
+  setTimeout,
+  clearTimeout,
+}};
+
+vm.runInNewContext(code, sandbox, {{ filename: 'background.js' }});
+
+function callMsg(msg, tabId = 7) {{
+  return new Promise((resolve) => onMsg(msg, {{ tab: {{ id: tabId }} }}, resolve));
+}}
+const flush = () => new Promise((r) => setTimeout(r, 40));
+
+(async () => {{
+  assert.ok(onWebReq && onTabUpdated && onMsg, 'Listeners must register');
+
+  // Seed active fill on tab 7
+  await callMsg({{ action: 'SET_ACTIVE_FILL', folder: 'test-formy', title: 'Formy Studio - Maglione', startedAt: Date.now() }}, 7);
+
+  // 1. Draft save (200) and failed POST (422) must NOT trigger PATCH
+  onWebReq({{ method: 'POST', statusCode: 200, tabId: 7, url: 'https://www.vinted.it/api/v2/item_upload/drafts' }});
+  onWebReq({{ method: 'POST', statusCode: 422, tabId: 7, url: 'https://www.vinted.it/api/v2/item_upload/items' }});
+  await flush();
+  assert.strictEqual(fetchCalls.length, 0, 'Draft or 422 POST must not mark published');
+
+  // 2. Successful item creation POST (201) triggers PATCH immediately + notifies PWA & Vinted tab
+  onWebReq({{ method: 'POST', statusCode: 201, tabId: 7, url: 'https://www.vinted.it/api/v2/item_upload/items' }});
+  await flush();
+  assert.strictEqual(fetchCalls.length, 1);
+  assert.strictEqual(fetchCalls[0].method, 'PATCH');
+  assert.ok(fetchCalls[0].url.endsWith('/api/items/test-formy'));
+  assert.deepStrictEqual(fetchCalls[0].body, {{ status: 'published' }});
+  assert.strictEqual(store.vp_active_fill, undefined, 'vp_active_fill must be cleared');
+  assert.ok(tabMsgs.some((m) => m.tabId === 99 && m.msg.action === 'ITEMS_CHANGED' && m.msg.folder === 'test-formy'));
+  assert.ok(tabMsgs.some((m) => m.tabId === 7 && m.msg.action === 'AUTO_PUBLISHED_NOTICE' && m.msg.folder === 'test-formy'));
+
+  // 3. Subsequent redirect to /items/987654-slug enriches listing_id
+  onTabUpdated(7, {{ url: 'https://www.vinted.it/items/987654-slug' }});
+  await flush();
+  assert.strictEqual(fetchCalls.length, 2);
+  assert.deepStrictEqual(fetchCalls[1].body, {{
+    status: 'published',
+    listing_id: 'https://www.vinted.it/items/987654-slug',
+  }});
+
+  // 4. Fallback: without webRequest, SET_SUBMIT_CLICKED + redirect to /member/123456 marks published
+  await callMsg({{ action: 'SET_ACTIVE_FILL', folder: 'polo-blu', title: 'Polo Blu', startedAt: Date.now() }}, 12);
+  await callMsg({{ action: 'SET_SUBMIT_CLICKED', folder: 'polo-blu', title: 'Polo Blu Modificato', submitClickedAt: Date.now() }}, 12);
+  assert.strictEqual(store.vp_active_fill.title, 'Polo Blu Modificato');
+  onTabUpdated(12, {{ url: 'https://www.vinted.it/member/123456' }});
+  await flush();
+  assert.strictEqual(fetchCalls.length, 3);
+  assert.ok(fetchCalls[2].url.endsWith('/api/items/polo-blu'));
+  assert.deepStrictEqual(fetchCalls[2].body, {{ status: 'published' }});
+  assert.strictEqual(store.vp_active_fill, undefined);
+
+  console.log('BG_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"Node bg test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    assert "BG_OK" in proc.stdout
+
+
+def test_extension_auto_publish_italian_button_and_manual_title_match():
+    import time
+
+    vinted_form_js = (EXT_DIR / "vinted_form.js").read_text(encoding="utf-8")
+    content_vinted_js = (EXT_DIR / "content_vinted.js").read_text(encoding="utf-8")
+    widget_css = (EXT_DIR / "widget.css").read_text(encoding="utf-8")
+    sample_b64 = _make_sample_jpeg_b64()
+
+    sample_item = {
+        "folder": "test-formy",
+        "status": "approved",
+        "photo_count": 1,
+        "photos": [
+            {
+                "index": 0,
+                "filename": "front.jpg",
+                "url": "/api/media/photo/test-formy/front.jpg",
+                "vinted_url": "/api/media/photo/test-formy/front.jpg?vinted=1",
+            }
+        ],
+        "listing_data": {
+            "title": "Formy Studio - Maglione Pugnale Snow Effect",
+            "description": "Maglione girocollo effetto neve in ottime condizioni.",
+            "category_path": ["Uomo", "Abbigliamento", "Maglioni e pullover"],
+            "brand": "Formy Studio",
+            "size": "M",
+            "condition": "Ottime condizioni",
+            "color": "Blu",
+            "material": "",
+            "gender": "Uomo",
+            "price": 45.5,
+            "photo_order": [0],
+        },
+    }
+
+    # Custom Vinted page with type="button" and Italian label "Carica articolo" (no upload-form-save-button)
+    italian_btn_html = _build_unmounting_vinted_html(
+        suggestions={"701": "Uomo > Abbigliamento > Maglioni e pullover"},
+        search_db={},
+        include_fashion_fields=True,
+    ).replace(
+        '<button data-testid="upload-form-save-button">Carica</button>',
+        '<button type="button" id="custom-it-upload">Carica articolo</button>',
+    ).replace(
+        "$('[data-testid=\"upload-form-save-button\"]').onclick = () => {",
+        "$('#custom-it-upload').onclick = () => {",
+    ).replace(
+        "https://www.vinted.it/items/999-test",
+        "https://www.vinted.it/member/general/items",
+    )
+
+    member_general_html = """<!doctype html><html><body>
+      <h1>I tuoi annunci</h1>
+      <div class="feed-grid__item">
+        <a href="/items/777111-formy-snow">Formy Studio - Maglione Snow Edizione</a>
+      </div>
+    </body></html>"""
+
+    member_123_html = """<!doctype html><html><body>
+      <h1>Il mio guardaroba</h1>
+      <div class="feed-grid__item">
+        <a href="/items/666222-formy-web">Formy Studio - Maglione Pugnale Snow Effect</a>
+      </div>
+    </body></html>"""
+
+    def build_mock(initial_active=None, initial_last_pub=None):
+        return f"""
+(() => {{
+  window.__VP_FAST_TIMINGS = true;
+  window.__vpMessages = [];
+  window.__vpActiveFill = {json.dumps(initial_active, ensure_ascii=False)};
+  window.__vpLastPublished = {json.dumps(initial_last_pub, ensure_ascii=False)};
+  const ITEM = {json.dumps(sample_item, ensure_ascii=False)};
+  const SAMPLE_B64 = {json.dumps(sample_b64)};
+  const WIDGET_CSS = {json.dumps(widget_css)};
+
+  window.chrome = {{
+    runtime: {{
+      lastError: null,
+      getURL: (p) => (p === 'widget.css' ? 'data:text/css;base64,' + btoa(unescape(encodeURIComponent(WIDGET_CSS))) : p),
+      onMessage: {{ addListener: () => {{}} }},
+      sendMessage: (msg, cb) => {{
+        window.__vpMessages.push(msg);
+        if (typeof window.__vpRecordMsg === 'function') {{
+          try {{ window.__vpRecordMsg(msg); }} catch {{}}
+        }}
+        setTimeout(() => {{
+          const a = msg && msg.action;
+          if (a === 'GET_CONFIG') cb({{ ok: true, config: {{ baseUrl: 'https://oracle.example.ts.net', token: 'tok' }} }});
+          else if (a === 'FETCH_ITEMS') cb({{ ok: true, items: [ITEM] }});
+          else if (a === 'FETCH_ITEM') cb({{ ok: true, item: ITEM }});
+          else if (a === 'FETCH_PHOTO_BASE64') cb({{ ok: true, base64: SAMPLE_B64, contentType: 'image/jpeg' }});
+          else if (a === 'GET_REPUBLISH_STATE') cb({{ ok: true, republish: null }});
+          else if (a === 'SET_ACTIVE_FILL') {{
+            window.__vpActiveFill = {{
+              folder: msg.folder,
+              title: msg.title,
+              startedAt: msg.startedAt,
+              submitClickedAt: null,
+            }};
+            cb({{ ok: true, activeFill: window.__vpActiveFill }});
+          }}
+          else if (a === 'SET_SUBMIT_CLICKED') {{
+            window.__vpActiveFill = {{
+              ...(window.__vpActiveFill || {{ folder: msg.folder, title: msg.title, startedAt: Date.now() }}),
+              title: String(msg.title || '').trim() || (window.__vpActiveFill && window.__vpActiveFill.title) || msg.folder,
+              submitClickedAt: msg.submitClickedAt || Date.now(),
+            }};
+            cb({{ ok: true, activeFill: window.__vpActiveFill }});
+          }}
+          else if (a === 'GET_ACTIVE_FILL') cb({{ ok: true, activeFill: window.__vpActiveFill }});
+          else if (a === 'GET_LAST_PUBLISHED') cb({{ ok: true, lastPublished: window.__vpLastPublished }});
+          else if (a === 'ATTACH_LISTING_URL') {{
+            if (window.__vpLastPublished) window.__vpLastPublished.listingUrl = msg.listing_id || '';
+            cb({{ ok: true, listingUrl: msg.listing_id || '' }});
+          }}
+          else if (a === 'MARK_PUBLISHED') {{
+            window.__vpLastPublished = {{
+              folder: msg.folder,
+              title: (window.__vpActiveFill && window.__vpActiveFill.title) || msg.folder,
+              listingUrl: msg.listing_id || '',
+              publishedAt: Date.now(),
+            }};
+            window.__vpActiveFill = null;
+            cb({{ ok: true, item: {{ ...ITEM, status: 'published', listing_id: msg.listing_id || null }} }});
+          }}
+          else cb({{ ok: true }});
+        }}, 5);
+      }},
+    }},
+  }};
+}})();
+"""
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            # --- Subcase A: Italian "Carica articolo" button + edited #title + /member/general/items ---
+            ctx_a = browser.new_context()
+            page_a = ctx_a.new_page()
+            msgs_a: list[dict] = []
+            page_a.expose_function("__vpRecordMsg", lambda m: msgs_a.append(m))
+
+            def route_a(route):
+                url = route.request.url
+                if url.startswith("https://www.vinted.it/items/new"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=italian_btn_html)
+                elif url.startswith("https://www.vinted.it/member/general/items"):
+                    route.fulfill(status=200, content_type="text/html; charset=utf-8", body=member_general_html)
+                else:
+                    route.abort()
+
+            page_a.route("https://www.vinted.it/**", route_a)
+            page_a.goto("https://www.vinted.it/items/new", wait_until="domcontentloaded")
+            page_a.add_script_tag(content=build_mock())
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+
+            page_a.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('.vp-fill-btn')",
+                timeout=5000,
+            )
+            page_a.evaluate(
+                "() => document.getElementById('vp-vinted-host').shadowRoot.querySelector('.vp-fill-btn').click()"
+            )
+            page_a.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('.vp-banner.vp-ok')?.textContent?.includes('in automatico')",
+                timeout=10000,
+            )
+            # Manual link should be discreet secondary link (not green button)
+            mark_link_cls = page_a.evaluate(
+                "() => document.getElementById('vp-vinted-host').shadowRoot.querySelector('#vp-mark-pub')?.className"
+            )
+            assert mark_link_cls == "vp-link-btn"
+
+            # User edits #title before clicking "Carica articolo"
+            page_a.fill("#title", "Formy Studio - Maglione Snow Edizione")
+            active_a = page_a.evaluate("() => window.__vpActiveFill")
+            with page_a.expect_navigation(url="https://www.vinted.it/member/general/items", timeout=5000):
+                page_a.click("#custom-it-upload")
+
+            sub_a = [m for m in msgs_a if m and m.get("action") == "SET_SUBMIT_CLICKED"]
+            assert len(sub_a) >= 1
+            assert sub_a[-1]["title"] == "Formy Studio - Maglione Snow Edizione"
+            active_a["title"] = sub_a[-1]["title"]
+            active_a["submitClickedAt"] = sub_a[-1]["submitClickedAt"]
+
+            page_a.add_script_tag(content=build_mock(initial_active=active_a))
+            page_a.add_script_tag(content=vinted_form_js)
+            page_a.add_script_tag(content=content_vinted_js)
+            page_a.wait_for_function(
+                "() => window.__vpMessages.some(m => m && m.action === 'MARK_PUBLISHED')",
+                timeout=5000,
+            )
+            pub_a = page_a.evaluate("() => window.__vpMessages.filter(m => m && m.action === 'MARK_PUBLISHED')")
+            assert len(pub_a) == 1
+            assert pub_a[0]["folder"] == "test-formy"
+            assert pub_a[0]["listing_id"] == "https://www.vinted.it/items/777111-formy-snow"
+            ctx_a.close()
+
+            # --- Subcase B: lastPublished already set by webRequest without listingUrl -> enrich on /member/123456 ---
+            ctx_b = browser.new_context()
+            page_b = ctx_b.new_page()
+            page_b.route(
+                "https://www.vinted.it/member/123456",
+                lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=member_123_html),
+            )
+            page_b.goto("https://www.vinted.it/member/123456", wait_until="domcontentloaded")
+            lp_b = {
+                "folder": "test-formy",
+                "title": "Formy Studio - Maglione Pugnale Snow Effect",
+                "listingUrl": "",
+                "publishedAt": int(time.time() * 1000) - 2000,
+            }
+            page_b.add_script_tag(content=build_mock(initial_last_pub=lp_b))
+            page_b.add_script_tag(content=vinted_form_js)
+            page_b.add_script_tag(content=content_vinted_js)
+            page_b.wait_for_function(
+                "() => window.__vpMessages.some(m => m && m.action === 'ATTACH_LISTING_URL')",
+                timeout=5000,
+            )
+            att = page_b.evaluate("() => window.__vpMessages.filter(m => m && m.action === 'ATTACH_LISTING_URL')")
+            assert att[0]["folder"] == "test-formy"
+            assert att[0]["listing_id"] == "https://www.vinted.it/items/666222-formy-web"
+            text_b = page_b.evaluate("() => document.getElementById('vp-vinted-host').shadowRoot.textContent")
+            assert "Pubblicato e salvato" in text_b
+            ctx_b.close()
+
+            # --- Subcase C: manual publish WITHOUT clicking "Compila" matches Guardaroba item by exact title ---
+            ctx_c = browser.new_context()
+            page_c = ctx_c.new_page()
+            msgs_c: list[dict] = []
+            page_c.expose_function("__vpRecordMsg", lambda m: msgs_c.append(m))
+            manual_html = """<!doctype html><html><body><main>
+              <input id="title">
+              <button type="button" data-testid="upload-form-save-button">Carica</button>
+            </main></body></html>"""
+            page_c.route(
+                "https://www.vinted.it/items/new",
+                lambda r: r.fulfill(status=200, content_type="text/html; charset=utf-8", body=manual_html),
+            )
+            page_c.goto("https://www.vinted.it/items/new", wait_until="domcontentloaded")
+            page_c.add_script_tag(content=build_mock())
+            page_c.add_script_tag(content=vinted_form_js)
+            page_c.add_script_tag(content=content_vinted_js)
+            page_c.wait_for_function(
+                "() => document.getElementById('vp-vinted-host')?.shadowRoot?.querySelector('.vp-fill-btn')",
+                timeout=5000,
+            )
+            page_c.fill("#title", "Formy Studio - Maglione Pugnale Snow Effect")
+            page_c.click('[data-testid="upload-form-save-button"]')
+            page_c.wait_for_function(
+                "() => window.__vpMessages.some(m => m && m.action === 'SET_ACTIVE_FILL') && window.__vpMessages.some(m => m && m.action === 'SET_SUBMIT_CLICKED')",
+                timeout=5000,
+            )
+            active_c = page_c.evaluate("() => window.__vpActiveFill")
+            assert active_c["folder"] == "test-formy"
+            assert active_c["submitClickedAt"] is not None
+            ctx_c.close()
+        finally:
+            browser.close()
+
 

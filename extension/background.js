@@ -8,6 +8,8 @@ const REPUBLISH_KEY = "vp_republish_queue";
 const PROFILE_URL_KEY = "vp_profile_url";
 const VINTED_NEW_URL = "https://www.vinted.it/items/new";
 const ACTIVE_FILL_TTL_MS = 30 * 60 * 1000;
+const SUBMIT_RECENT_TTL_MS = 120 * 1000;
+const LAST_PUBLISHED_TTL_MS = 45 * 1000;
 const PWA_URL_PATTERNS = [
   "https://cri5282.github.io/vinted-publisher/*",
   "http://127.0.0.1:8765/*",
@@ -123,7 +125,51 @@ async function notifyPwaTabs(payload, actionName = "ITEMS_CHANGED") {
   }
 }
 
-async function markFolderPublished(folder, listingId) {
+function isVintedPublishApiRequest(details) {
+  if (!details || details.method !== "POST") return false;
+  if (!(details.statusCode >= 200 && details.statusCode < 300)) return false;
+  let u;
+  try {
+    u = new URL(String(details.url || ""));
+  } catch {
+    return false;
+  }
+  if (u.hostname !== "www.vinted.it" && u.hostname !== "vinted.it") return false;
+  const p = u.pathname;
+  if (/\/(drafts?|photos?|images?|comments?|offers?|favourites?|messages?|reports?|bump)\b/i.test(p)) {
+    return false;
+  }
+  return /^\/(?:api\/v\d+|web\/api\/[^/]+)\/(?:item_upload\/)?items\/?$/i.test(p);
+}
+
+async function attachListingUrl(folder, listingUrl) {
+  const cleanFolder = String(folder || "").trim();
+  const cleanUrl = String(listingUrl || "").trim();
+  if (!cleanFolder) throw new Error("Cartella articolo mancante.");
+  if (!/^https:\/\/(?:www\.)?vinted\.it\/items\/\d+(?:[-/]|$)/i.test(cleanUrl)) {
+    throw new Error("URL annuncio Vinted non valido.");
+  }
+  const cfg = await getConfig();
+  await apiFetch(cfg, `/api/items/${encodeURIComponent(cleanFolder)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status: "published", listing_id: cleanUrl }),
+  });
+  const lp = await getLastPublished();
+  await setLastPublished({
+    folder: cleanFolder,
+    title: (lp && lp.folder === cleanFolder && lp.title) || cleanFolder,
+    listingUrl: cleanUrl,
+    publishedAt: (lp && lp.folder === cleanFolder && lp.publishedAt) || Date.now(),
+  });
+  await notifyPwaTabs({
+    folder: cleanFolder,
+    status: "published",
+    listing_id: cleanUrl,
+  });
+  return cleanUrl;
+}
+
+async function markFolderPublished(folder, listingId, opts = {}) {
   const cleanFolder = String(folder || "");
   if (!cleanFolder) throw new Error("Cartella articolo mancante.");
   if (markingFolders.has(cleanFolder)) {
@@ -159,6 +205,18 @@ async function markFolderPublished(folder, listingId) {
       status: "published",
       listing_id: listingId ? String(listingId) : null,
     });
+    if (opts && opts.notifyTabId != null && chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+      try {
+        await chrome.tabs.sendMessage(opts.notifyTabId, {
+          action: "AUTO_PUBLISHED_NOTICE",
+          folder: cleanFolder,
+          title: resolvedTitle,
+          listingUrl: listingId ? String(listingId) : "",
+        });
+      } catch {
+        // Tab may have already navigated away
+      }
+    }
     return item;
   } finally {
     markingFolders.delete(cleanFolder);
@@ -298,6 +356,11 @@ async function handleMessage(msg, sender) {
       return { ok: true, item };
     }
 
+    case "ATTACH_LISTING_URL": {
+      const listingUrl = await attachListingUrl(msg.folder, msg.listing_id);
+      return { ok: true, listingUrl };
+    }
+
     case "SET_ACTIVE_FILL": {
       const rep = await getRepublishState();
       if (rep && rep.stage === "filling") {
@@ -323,7 +386,7 @@ async function handleMessage(msg, sender) {
       const entry = {
         ...(existing || {}),
         folder,
-        title: (existing && existing.title) || String(msg.title || folder),
+        title: String(msg.title || "").trim() || (existing && existing.title) || folder,
         startedAt: (existing && existing.startedAt) || Date.now(),
         submitClickedAt: Number(msg.submitClickedAt || Date.now()),
         tabId: sender && sender.tab ? sender.tab.id : existing && existing.tabId != null ? existing.tabId : null,
@@ -507,6 +570,39 @@ async function handleMessage(msg, sender) {
   }
 }
 
+if (chrome.webRequest && chrome.webRequest.onCompleted && typeof chrome.webRequest.onCompleted.addListener === "function") {
+  chrome.webRequest.onCompleted.addListener(
+    (details) => {
+      if (!isVintedPublishApiRequest(details)) return;
+      (async () => {
+        try {
+          const rep = await getRepublishState();
+          if (rep && rep.stage === "filling" && rep.activeDraft) {
+            const repAge = Date.now() - Number(rep.activeDraft.startedAt || rep.startedAt || 0);
+            if (repAge <= ACTIVE_FILL_TTL_MS) {
+              const now = Date.now();
+              rep.activeDraft.submitClickedAt = now;
+              rep.activeDraft.apiPublishConfirmedAt = now;
+              await setRepublishState(rep);
+              return;
+            }
+          }
+
+          const active = await getActiveFill();
+          if (!active || !active.folder) return;
+          if (Date.now() - Number(active.startedAt || 0) >= ACTIVE_FILL_TTL_MS) return;
+          if (active.tabId != null && details.tabId >= 0 && active.tabId !== details.tabId) return;
+          const notifyTabId = details.tabId >= 0 ? details.tabId : active.tabId;
+          await markFolderPublished(active.folder, null, { notifyTabId });
+        } catch {
+          // Keep vp_active_fill intact so redirect/content script can retry visibly
+        }
+      })();
+    },
+    { urls: ["https://www.vinted.it/*", "https://vinted.it/*"], types: ["xmlhttprequest", "other"] },
+  );
+}
+
 if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (!changeInfo || !changeInfo.url) return;
@@ -518,15 +614,37 @@ if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addList
     }
     if (u.hostname !== "www.vinted.it" && u.hostname !== "vinted.it") return;
     const p = u.pathname.replace(/\/+$/, "");
-    if (!/^\/items\/\d+(?:[-/]|$)/.test(p) || /\/edit$/.test(p)) return;
+    if (p === "/items/new" || /\/edit$/.test(p)) return;
+    if (/^(?:\/member)?\/(login|signup|register)\b/i.test(p)) return;
+
+    const isItemUrl = /^\/items\/\d+(?:[-/]|$)/.test(p);
+    const listingUrl = isItemUrl ? `${u.origin}${u.pathname}` : null;
 
     (async () => {
       try {
         const active = await getActiveFill();
-        if (!active || !active.folder) return;
-        if (active.tabId != null && active.tabId !== tabId) return;
-        if (Date.now() - Number(active.startedAt || 0) >= ACTIVE_FILL_TTL_MS) return;
-        await markFolderPublished(active.folder, `${u.origin}${u.pathname}`);
+        if (active && active.folder) {
+          if (active.tabId != null && active.tabId !== tabId) return;
+          if (Date.now() - Number(active.startedAt || 0) >= ACTIVE_FILL_TTL_MS) return;
+          const submitRecent = Boolean(
+            active.submitClickedAt && Date.now() - Number(active.submitClickedAt) <= SUBMIT_RECENT_TTL_MS,
+          );
+          if (isItemUrl || submitRecent) {
+            await markFolderPublished(active.folder, listingUrl);
+          }
+          return;
+        }
+        if (isItemUrl) {
+          const lp = await getLastPublished();
+          if (
+            lp &&
+            lp.folder &&
+            !lp.listingUrl &&
+            Date.now() - Number(lp.publishedAt || 0) <= LAST_PUBLISHED_TTL_MS
+          ) {
+            await attachListingUrl(lp.folder, listingUrl);
+          }
+        }
       } catch {
         // Keep vp_active_fill intact so content_vinted.js can show a visible retry UI
       }

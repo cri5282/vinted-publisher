@@ -4,7 +4,7 @@
 
   const STORAGE_KEY = "vinted_publisher_server_v1";
   const PROFILE_STORAGE_KEY = "vinted_publisher_profile_url_v1";
-  const EXT_VERSION = "0.3.0";
+  const EXT_VERSION = "0.3.1";
 
   document.documentElement.dataset.vpExtension = EXT_VERSION;
 
